@@ -1,0 +1,2168 @@
+name: VORQEN Munch | BakaSU + SUSFS 2.4.0 + NoMount 2.3.1
+# Nama yang tampil di tab Actions dan daftar workflow (hanya label, tidak mempengaruhi build).
+# run-name = judul tiap run, memuat commit BakaSU yang dipakai saat Run workflow.
+run-name: VORQEN Munch - BakaSU ${{ inputs.ksu_ref || '903493e7' }}
+
+# Basis: liyafe1997/kernel_xiaomi_sm8250_mod (branch android15-lineage22-mod), varian MIUI/HyperOS.
+# Resep build mengikuti build.sh tree tersebut (defconfig munch_defconfig, flag MIUI, patch dts panel).
+# Varian AOSP TIDAK dipakai: di HyperOS driver display-nya beda dan layar jadi hitam.
+#
+# Root: BakaSU (Baka-SU/BakaSU), dipasang dengan resep yang sama dengan build whyred:
+#   - clone PENUH (bukan setup.sh) + checkout ref (commit/tag/branch); ksu_ref kosong = ujung branch bawaan
+#   - gerbang fix SELinux: commit "fix detection point caused by susfs skip commits" (AlexLiuDev233) harus ada
+#     di riwayat ref yang dipakai (SUSFS melewati update latest_granting upstream; tanpa fix ini, /sys/fs/selinux/access
+#     di build SUSFS bisa terdeteksi dirty-sepolicy)
+#   - hook: BakaSU built-in "SUSFS Inline Hook" (CONFIG_KSU_SUSFS sebagai pilihan hook, bukan manual/tracepoint);
+#     hook ksu_handle_* dipasang oleh skrip Jack (susfs_inline_hook_patches.sh, sudah di-clone step SUSFS kernel-side)
+#   - SUSFS sisi-KernelSU: SUDAH bawaan BakaSU (kernel/Kconfig, feature/sucompat.c, feature/selinux_hide/*), TIDAK
+#     perlu lagi patch eksternal (patch 10/11 xxKSU/tiann dibuang)
+#   - selinux_hide BakaSU: fallback implementasi sendiri (my_write_context/my_write_access/my_setprocattr) untuk
+#     kernel tanpa anchor susfs (patch Jack 4.19 ini termasuk), diverifikasi di step "Diagnosis SELinux/DirtySepolicy"
+#   Rilis ini butuh manager BakaSU v4.2.0-rc3: pakai APK dari rilis yang sama (cek versionCode via input ksu_version_code).
+#   Kode versi driver (KSU_VERSION) disamakan dengan versionCode manager lewat ksu_sync_version (default aktif).
+# NoMount: v2.3.1 (maxsteeel), built-in (protokol wire v23, sama dengan v2.3.0 -> driver & modul v2.3.0/v2.3.1 saling
+#   kompatibel, tapi disarankan update bersamaan). Pasang juga metamodule NoMount v2.3.1 lewat manager setelah flash.
+# SUSFS bersifat opsional lewat input susfs_enable. 10 opsi SUSFS (SUS_PATH, SUS_MOUNT, SUS_KSTAT, SPOOF_UNAME, ENABLE_LOG,
+#   HIDE_KSU_SUSFS_SYMBOLS, SPOOF_CMDLINE_OR_BOOTCONFIG, OPEN_REDIRECT, SUS_MAP, PRIORITY_UID_FILTER) sama dengan build whyred;
+#   opsi ke-10 (filter uid prioritas, CMD 0x60030) native di patch Jack >= 38bbbd5, matikan lewat input susfs_priority_uid_filter.
+# fgetpriority (aerath-stuff): menyaring sys_getpriority/setpriority/ioprio_get/ioprio_set untuk UID aplikasi lain.
+#   Dibangun BUILT-IN (drivers/fgetpriority, CONFIG_FGETPRIORITY=y, find_user() noinline), sama dengan build whyred; tidak ada modul .ko.
+#   Matikan lewat input fgetpriority.
+
+on:
+  workflow_dispatch:
+    inputs:
+      toolchain:
+        description: "Toolchain: proton (bawaan tree), zyc (default, ZyCromerZ Clang 16.0.6), both (dua-duanya paralel)"
+        type: choice
+        options: [proton, zyc, both]
+        default: zyc
+      ksu_ref:
+        description: "Hash commit / tag / branch BakaSU (Baka-SU/BakaSU). Default = 903493e7c81f (run Actions 47219125583, 'kernel: stop using strncpy() (#692)'; manager v4.2.0-rc3 / 35300). KOSONG = commit terbaru branch bawaan."
+        type: string
+        default: "903493e7c81f"
+      ksu_require_selinux_fix:
+        description: "Hentikan build bila perbaikan SELinux BakaSU tidak ada di riwayat ref yang dipakai: 'fix detection point caused by susfs skip commits', 're-add fallback for is_original_xxx failed' (4ca505a), dan 'add ksu_advance_original_types compat layer' (6a9851e)."
+        type: boolean
+        default: true
+      ksu_sync_version:
+        description: "Samakan angka versi driver (KSU_VERSION) dengan ksu_version_code (versionCode manager)."
+        type: boolean
+        default: true
+      ksu_version_code:
+        description: "versionCode manager BakaSU yang dipakai. Default 35300 = APK BakaSU_v4_2_0-rc3_35300."
+        type: string
+        default: "35300"
+      build_user:
+        description: "Nama pembuat yang tampil di /proc/version dan uname -v (bagian sebelum @). Default kurosakiJin."
+        type: string
+        default: "kurosakiJin"
+      build_host:
+        description: "Nama host yang tampil di /proc/version dan uname -v (bagian sesudah @). Default bankai. Pakai huruf kecil, angka, titik, atau tanda hubung, tanpa spasi."
+        type: string
+        default: "bankai"
+      susfs_enable:
+        description: "Pasang SUSFS (patch kernel 4.19 v2.4.0 + sisi BakaSU bawaan, tanpa patch eksternal). Matikan untuk build tanpa SUSFS."
+        type: boolean
+        default: true
+      susfs_priority_uid_filter:
+        description: "Nyalakan CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER (filter uid pada getpriority/setpriority/ioprio, dipakai fitur hide_third_party_apps BRENE, CMD 0x60030). Default AKTIF. Matikan bila ingin tanpa hook di sys.c/ioprio.c."
+        type: boolean
+        default: true
+      debug_fs:
+        description: "Nyalakan CONFIG_DEBUG_FS (DEFAULT mati sesuai resep MIUI tree; tidak dibutuhkan KernelSU kprobes)"
+        type: boolean
+        default: false
+      fgetpriority:
+        description: "Bangun fgetpriority (aerath-stuff) sebagai BUILT-IN di kernel (menyaring getpriority/setpriority/ioprio untuk UID aplikasi lain). Default AKTIF. Tidak ada modul .ko lagi."
+        type: boolean
+        default: true
+      fgetpriority_ref:
+        description: "Commit/tag fgetpriority. Kosong = commit yang di-pin di workflow (be4ea47f)."
+        type: string
+        default: ""
+
+permissions:
+  contents: write   # dibutuhkan untuk membuat GitHub Release
+
+env:
+  ARCH: arm64
+  SUBARCH: arm64
+  KBUILD_BUILD_USER: ${{ inputs.build_user || 'kurosakiJin' }}
+  KBUILD_BUILD_HOST: ${{ inputs.build_host || 'bankai' }}
+  TZ: Asia/Jakarta
+  NOMOUNT_VERSION: v2.3.1
+  KERNEL_REPO: https://github.com/liyafe1997/kernel_xiaomi_sm8250_mod
+  KERNEL_BRANCH: android15-lineage22-mod
+  DEVICE: munch
+  # proton = proton-clang 20210522 (bawaan build.sh tree). zyc = ZyCromerZ Clang 16.0.6 (uji).
+  # Nama file asset zyc dicari otomatis lewat GitHub API: https://github.com/ZyCromerZ/Clang/releases
+  ZYC_TAG: "16.0.6-20260807-release"
+  # Tampilan versi kernel: 4.19.352-vorqen (label kosmetik; source asli 4.19.325)
+  KERNEL_SUBLEVEL: "352"
+  KERNEL_LOCALVERSION: "-vorqen"
+
+  # --- BakaSU (Baka-SU/BakaSU), clone penuh + checkout ref; ksu_ref kosong = commit terbaru branch bawaan ---
+  KSU_REPO: https://github.com/Baka-SU/BakaSU
+  KSU_REF: ${{ inputs.ksu_ref || '903493e7c81f' }}
+  KSU_REQUIRE_SELINUX_FIX: ${{ inputs.ksu_require_selinux_fix == false && 'false' || 'true' }}
+  KSU_SELINUX_FIX_SUBJECT: "fix detection point caused by susfs skip commits"
+  # Perbaikan selinux_hide (35287, 4ca505a): fallback bila metadata is_original gagal (mis. sepolicy diubah langsung oleh modul lain).
+  KSU_SELINUX_HIDE_FIX_SUBJECT: "re-add fallback for is_original_xxx failed"
+  # Lapisan kompatibilitas selinux_hide (35292, 6a9851e): ksu_advance_original_types() untuk modul kernel lain (mis. YukiZygisk).
+  KSU_SELINUX_COMPAT_SUBJECT: "add ksu_advance_original_types compat layer"
+  KSU_SYNC_VERSION: ${{ inputs.ksu_sync_version == false && 'false' || 'true' }}
+  KSU_VERSION_CODE: ${{ inputs.ksu_version_code || '35300' }}
+  KSU_MANAGER_PKG: com.resukisu.resukisu
+  KSU_MANAGER_CERT_SIZE: "0x377"
+  KSU_MANAGER_CERT_SHA256: "d3469712b6214462764a1d8d3e5cbe1d6819a0b629791b9f4101867821f1df64"
+  KSU_STEALTH: "true"
+  DEBUG_FS_ON: ${{ inputs.debug_fs == true && 'true' || 'false' }}
+
+  # fgetpriority (aerath-stuff), BUILT-IN (drivers/fgetpriority, folder kernel/ di branch default). FGP_REF = commit yang di-pin; kosongkan untuk ujung branch.
+  FGP_ENABLE: ${{ inputs.fgetpriority == false && 'false' || 'true' }}
+  FGP_REPO: https://github.com/aerath-stuff/fgetpriority
+  FGP_REF: ${{ inputs.fgetpriority_ref || 'be4ea47fa651c80a068e477d5a3627270b7bd683' }}
+  # SELinux enforcing bersih: matikan jalur SELinux disabled/boot-param.
+  SELINUX_HARDEN: "true"
+  # "false" = aturan sepolicy driver dipakai apa adanya (standar KernelSU: hanya domain su yang permissive).
+  KSU_SEPOLICY_NO_PERMISSIVE: "false"
+
+  # SUSFS: patch sisi kernel 4.19 v2.4.0 (non-GKI / de-inlined, NonGKI_Kernel_Build_2nd). Sisi KernelSU SUDAH bawaan
+  # BakaSU (tidak ada lagi step "Setup SUSFS sisi KernelSU" seperti build xxKSU).
+  SUSFS_ENABLE: ${{ inputs.susfs_enable == false && 'false' || 'true' }}
+  SUSFS_PATCH_REPO: https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd
+  # Patch kernel 4.19 v2.4.0 di-pin ke commit 4b0766b (Patches/Patch/susfs_patch_to_4.19.patch, repo Jack).
+  # Kosongkan SUSFS_PATCH_COMMIT untuk memakai ujung (HEAD) repo Jack. Filter prioritas native sudah ada sejak 38bbbd5.
+  SUSFS_PATCH_COMMIT: 4b0766bdf5d568b695dfbb19994788f14c636f2b
+  # sha256 patch v2.4.0 yang kamu unggah (susfs_patch_to_4_19 (8), isi sama dengan (8)_1). Beda = hanya peringatan (patch Jack berubah lagi).
+  SUSFS_PATCH_SHA256_EXPECT: "2b8993e6d3f57e0ae608eea7ef4bfe41af59abf744d0fa69eaaec31318108f57"
+  SUSFS_PATCH_PATH: Patches/Patch/susfs_patch_to_4.19.patch
+  # Skrip hook inline Jack (dipasang setelah patch kernel-side di atas), repo & path sama (satu clone dipakai bersama).
+  SUSFS_INLINE_HOOK_PATH: Patches/susfs_inline_hook_patches.sh
+  # Opsi SUSFS (10) yang diperiksa ada di Kconfig BakaSU (tanpa prefix CONFIG_), dipakai step "Pastikan SUSFS bawaan BakaSU lengkap".
+  SUSFS_OPTS: "KSU_SUSFS KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP KSU_SUSFS_PRIORITY_UID_FILTER"
+  # Tree sudah membawa SUSFS lama (v1.5.7: fs/susfs.c, sus_su.c) yang bentrok dengan v2.x. Dibuang lewat git revert.
+  # Tetap dijalankan walau SUSFS baru dimatikan (jalur terbukti).
+  SUSFS_REMOVE_LEGACY: "true"
+  # Log kernel SUSFS (CONFIG_KSU_SUSFS_ENABLE_LOG) DINYALAKAN: SUSFS menulis log ke dmesg (`dmesg | grep -i susfs`).
+  # Catatan: log ikut jalan di jalur hot (stat/open/mount/maps) dan sebelumnya dimatikan karena memicu stutter di game.
+  # Kalau stutter muncul lagi, kembalikan ke "false".
+  SUSFS_KERNEL_LOG: "true"
+  # Filter uid prioritas (patch Jack + guard Kconfig ala susfs4ksu upstream) = opsi SUSFS ke-10. Bisa dimatikan lewat input susfs_priority_uid_filter.
+  SUSFS_PRIORITY_UID_FILTER: ${{ inputs.susfs_priority_uid_filter == false && 'false' || 'true' }}
+
+  # Jaringan (5G + WiFi): TCP bbr, power-save cfg80211 mati, opsi netfilter tambahan.
+  NET_TUNE: "true"
+  # IPC_LOGGING dimatikan demi RAM. Set "false" bila 5G/WiFi putus-putus dan perlu log Qualcomm.
+  IPC_LOGGING_OFF: "true"
+  # Default MM: swappiness 60 (default upstream) dan lru_gen min_ttl 1000 ms (rekomendasi upstream untuk beban interaktif).
+  # Hanya mengubah bila polanya ditemukan di source; tidak ketemu = dilewati dengan peringatan.
+  MM_TUNE: "true"
+  MM_TUNE_SWAPPINESS: "60"
+  MM_TUNE_LRU_GEN_MIN_TTL_MS: "1000"
+  # Governor CPU default saat boot = schedutil (kebersihan saja; power-HAL menimpanya setelah boot).
+  # Tabel OPP CPU/GPU dan governor GPU SENGAJA tidak disentuh (butuh profiling di perangkat).
+  CPU_GOV_DEFAULT_SCHEDUTIL: "true"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04   # proton-clang 2021 + host gcc 11: sama dengan lingkungan resep build.sh tree
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ${{ fromJSON(inputs.toolchain == 'both' && '["proton","zyc"]' || format('["{0}"]', inputs.toolchain)) }}
+    env:
+      TOOLCHAIN: ${{ matrix.toolchain }}
+    steps:
+      - name: Cleanup disk
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git curl wget bison flex zip unzip bc cpio rsync \
+            libssl-dev libelf-dev lz4 zstd libarchive-tools patchelf python-is-python3 \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+          python --version
+
+      - name: Setup toolchain (proton-clang 20210522 bawaan tree)
+        if: matrix.toolchain == 'proton'
+        run: |
+          set -eo pipefail
+          mkdir -p "$HOME/proton-clang"
+          cd "$HOME/proton-clang"
+          wget -q https://github.com/kdrag0n/proton-clang/archive/refs/tags/20210522.zip
+          unzip -q 20210522.zip
+          rm -f 20210522.zip
+          TC="$HOME/proton-clang/proton-clang-20210522/bin"
+          test -x "$TC/clang" || { echo "::error::clang tidak ditemukan di $TC"; exit 1; }
+          echo "$TC" >> "$GITHUB_PATH"
+          export PATH="$TC:$PATH"
+          clang --version | head -1
+          for t in aarch64-linux-gnu-ld arm-linux-gnueabi-ld; do
+            if command -v "$t" >/dev/null 2>&1; then "$t" --version | head -1
+            else echo "::warning::$t tidak ada di toolchain ini (dipasang dari paket binutils-* apt)"; fi
+          done
+
+      - name: Setup toolchain (ZyCromerZ Clang 16.0.6)
+        if: matrix.toolchain == 'zyc'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eo pipefail
+          mkdir -p "$HOME/zyc-clang"
+          cd "$HOME/zyc-clang"
+          echo "== Asset rilis ${ZYC_TAG} =="
+          gh api "repos/ZyCromerZ/Clang/releases/tags/${ZYC_TAG}" --jq '.assets[].name'
+          ASSET="$(gh api "repos/ZyCromerZ/Clang/releases/tags/${ZYC_TAG}" --jq '.assets[].name' | grep -E '^Clang-.*\.tar\.(gz|xz|zst)$' | head -1 || true)"
+          if [ -z "$ASSET" ]; then
+            echo "::error::Tidak ada asset Clang-*.tar.* di rilis ${ZYC_TAG} (lihat daftar di atas)"
+            exit 1
+          fi
+          echo "Mengunduh: $ASSET"
+          gh release download "$ZYC_TAG" --repo ZyCromerZ/Clang --pattern "$ASSET"
+          mkdir -p extracted
+          tar -xf "$ASSET" -C extracted
+          rm -f "$ASSET"
+          CLANG_BIN="$(find extracted -maxdepth 3 \( -type f -o -type l \) -name clang -path '*/bin/clang' | head -1 || true)"
+          test -n "$CLANG_BIN" || { echo "::error::bin/clang tidak ditemukan setelah ekstrak"; ls extracted; exit 1; }
+          TC="$(cd "$(dirname "$CLANG_BIN")" && pwd)"
+          echo "$TC" >> "$GITHUB_PATH"
+          export PATH="$TC:$PATH"
+          clang --version | head -1
+          for t in aarch64-linux-gnu-ld arm-linux-gnueabi-ld ld.lld llvm-ar; do
+            if command -v "$t" >/dev/null 2>&1; then "$t" --version | head -1
+            else echo "::warning::$t tidak ada di PATH"; fi
+          done
+
+      - name: Clone kernel source
+        run: |
+          set -eo pipefail
+          git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel_source
+          git -C kernel_source log -1 --format='Source: %h %s'
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) ' kernel_source/Makefile
+          test -f "kernel_source/arch/arm64/configs/${DEVICE}_defconfig"
+          test -d kernel_source/techpack/display
+
+      - name: Buang SUSFS lama bawaan tree (jika ada)
+        if: env.SUSFS_REMOVE_LEGACY == 'true'
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          if [ ! -f fs/susfs.c ]; then
+            echo "Tree tidak membawa SUSFS lama, tidak ada yang dibuang"
+            exit 0
+          fi
+          echo "== SUSFS lama terdeteksi di tree =="
+          ls fs/susfs.c fs/sus_su.c include/linux/susfs*.h include/linux/sus_su*.h 2>/dev/null || true
+          git fetch -q --unshallow 2>/dev/null || git fetch -q --depth=100000
+          PATHS="fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h fs/sus_su.c include/linux/sus_su.h"
+          COMMITS="$(git log --no-merges --format=%H -- $PATHS)"
+          echo "== Commit yang menyentuh file SUSFS (terbaru -> terlama) =="
+          git log --no-merges --format='%h %ad %s' --date=short -- $PATHS
+          if [ -z "$COMMITS" ]; then
+            echo "::error::Tidak ada commit yang bisa di-revert. Pakai tree/commit tanpa SUSFS, atau buang manual."
+            exit 1
+          fi
+          git config user.name ci
+          git config user.email ci@local
+          for c in $COMMITS; do
+            if ! git revert --no-commit "$c"; then
+              CONFLICTS="$(git diff --name-only --diff-filter=U)"
+              echo "== Konflik saat revert $c =="
+              echo "$CONFLICTS"
+              # Konflik di drivers/Kconfig & drivers/Makefile aman: pakai versi tree saat ini
+              # (step Setup KernelSU menambahkan entri kernelsu lagi secara idempotent).
+              BAD="$(echo "$CONFLICTS" | grep -v -E '^drivers/(Kconfig|Makefile)$' || true)"
+              if [ -n "$BAD" ]; then
+                git revert --abort || true
+                git reset -q --hard HEAD
+                echo "::error::Revert $c konflik di file penting: $BAD. Pakai tree tanpa SUSFS atau buang manual."
+                exit 1
+              fi
+              for f in $CONFLICTS; do
+                git checkout --ours -- "$f"
+                git add "$f"
+              done
+              git revert --quit
+            fi
+          done
+          # Sisa opsi SUSFS lama di defconfig (jika ada) dibuang; opsi yang benar diset ulang di step build.
+          sed -i '/^CONFIG_KSU_SUSFS/d' "arch/arm64/configs/${DEVICE}_defconfig" || true
+          if [ -e fs/susfs.c ] || grep -rqs 'CONFIG_KSU_SUSFS' fs include kernel; then
+            echo "== Sisa referensi SUSFS lama =="
+            grep -rn 'CONFIG_KSU_SUSFS' fs include kernel | head -40 || true
+            echo "::error::Masih ada sisa SUSFS lama setelah revert."
+            exit 1
+          fi
+          echo "::notice::SUSFS lama dibuang"
+
+      - name: Buang hook KernelSU lama bawaan tree (total, sadar #ifdef)
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          # Tree liyafe1997 membawa hook KernelSU gaya lama (blok #ifdef CONFIG_KSU ... #endif) di fs/exec.c, fs/open.c,
+          # fs/read_write.c, fs/stat.c, drivers/input/input.c, dll. Skrip hook Jack MELEWATI file yang sudah memuat
+          # "ksu_handle", dan BakaSU menolak nama hook lama (ksu_vfs_read_hook, ksu_input_hook, ksu_execveat_hook).
+          # Menghapus baris satu per satu dengan sed MERUSAK kode (extern multi-baris menggantung, "else" yatim setelah
+          # "if (ksu_execveat_hook)" dihapus). Skrip di bawah membuang blok preprosesor KSU utuh dan mempertahankan cabang #else.
+          # Dijalankan SEBELUM patch SUSFS supaya guard CONFIG_KSU_SUSFS_* milik SUSFS tidak ikut tersentuh (juga dikecualikan di skrip).
+          echo "== Berkas tree yang menyebut KSU (SEBELUM) =="
+          git grep -nE 'CONFIG_KSU|ksu_' -- '*.c' '*.h' | cut -c1-160 || echo "(tidak ada)"
+          cat > /tmp/strip_ksu.py <<'PYSTRIP'
+          #!/usr/bin/env python3
+          # Buang hook KernelSU lama bawaan tree dari berkas C/H yang DILACAK git.
+          # Semua blok #if/#ifdef/#ifndef/#elif yang kondisinya hanya bergantung pada CONFIG_KSU* dievaluasi dengan
+          # CONFIG_KSU* = TIDAK DIDEFINISIKAN; cabang yang mati dibuang, cabang hidup dipertahankan, baris direktifnya dihapus.
+          # Kondisi campuran (KSU + simbol lain) disederhanakan secara tri-state bila memungkinkan, selain itu dibiarkan
+          # dan dilaporkan oleh pemeriksaan akhir.
+          import re, subprocess, sys
+
+          KSU = re.compile(r'\bCONFIG_KSU(?!_SUSFS)\w*')
+
+          class Tri:
+              def __init__(s, v): s.v = v
+              def __and__(a, b):
+                  if a.v is False or b.v is False: return Tri(False)
+                  if a.v is True and b.v is True: return Tri(True)
+                  return Tri(None)
+              def __or__(a, b):
+                  if a.v is True or b.v is True: return Tri(True)
+                  if a.v is False and b.v is False: return Tri(False)
+                  return Tri(None)
+              def __invert__(a): return Tri(None if a.v is None else (not a.v))
+
+          def strip_comments(c):
+              c = re.sub(r'/\*.*?\*/', ' ', c)
+              return re.sub(r'//.*$', ' ', c).strip()
+
+          def evaluate(kind, cond):
+              cond = strip_comments(cond)
+              if kind in ('ifdef', 'ifndef'):
+                  name = cond.split()[0] if cond.split() else ''
+                  if not KSU.fullmatch(name): return None
+                  return kind == 'ifndef'
+              if not KSU.search(cond): return None
+              if re.search(r'==|!=|<=|>=|<|>|\+|-|\*|/|%|\?|:', cond): return None
+              e = re.sub(r'IS_(?:ENABLED|BUILTIN|MODULE|REACHABLE)\s*\(\s*CONFIG_KSU\w*\s*\)', ' \x01 ', cond)
+              e = re.sub(r'defined\s*\(\s*(\w+)\s*\)', lambda m: ' \x01 ' if KSU.fullmatch(m.group(1)) else ' \x02 ', e)
+              e = re.sub(r'defined\s+(\w+)', lambda m: ' \x01 ' if KSU.fullmatch(m.group(1)) else ' \x02 ', e)
+              e = KSU.sub(' \x01 ', e)
+              e = re.sub(r'\b[A-Za-z_]\w*\b', ' \x02 ', e)
+              e = re.sub(r'\b0\b', ' \x01 ', e)
+              e = re.sub(r'\b[1-9]\d*\b', ' \x03 ', e)
+              e = e.replace('\x01', 'T(False)').replace('\x02', 'T(None)').replace('\x03', 'T(True)')
+              e = e.replace('&&', '&').replace('||', '|')
+              e = re.sub(r'!(?!=)', '~', e)
+              try:
+                  r = eval(e, {'T': Tri, '__builtins__': {}}).v
+              except Exception:
+                  return None
+              return r
+
+          DIR = re.compile(r'^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$')
+
+          def process(text):
+              out, stack, changed = [], [], False
+              def emitting():
+                  return all(f['mode'] == 'unknown' or (f['mode'] == 'known' and f['active']) for f in stack)
+              lines = text.split('\n')
+              i = 0
+              while i < len(lines):
+                  line = lines[i]
+                  full = line
+                  while full.rstrip().endswith('\\') and i + 1 < len(lines):
+                      i += 1; full = full.rstrip()[:-1] + ' ' + lines[i]
+                  m = DIR.match(full)
+                  if not m:
+                      if emitting(): out.append(line if full is line else full)
+                      i += 1; continue
+                  d, rest = m.group(1), m.group(2)
+                  if d in ('if', 'ifdef', 'ifndef'):
+                      if not emitting():
+                          stack.append({'mode': 'dead'}); i += 1; continue
+                      v = evaluate(d, rest)
+                      if v is None:
+                          stack.append({'mode': 'unknown'}); out.append(full)
+                      else:
+                          stack.append({'mode': 'known', 'active': v, 'taken': v}); changed = True
+                  elif d == 'elif':
+                      f = stack[-1]
+                      if f['mode'] == 'unknown': out.append(full)
+                      elif f['mode'] == 'known':
+                          if f['taken']: f['active'] = False
+                          else:
+                              v = evaluate('if', rest)
+                              if v is None:
+                                  f['mode'] = 'unknown'; out.append('#if' + rest)
+                              else:
+                                  f['active'] = v; f['taken'] = v
+                  elif d == 'else':
+                      f = stack[-1]
+                      if f['mode'] == 'unknown': out.append(full)
+                      elif f['mode'] == 'known':
+                          f['active'] = not f['taken']; f['taken'] = True
+                  else:  # endif
+                      f = stack.pop()
+                      if f['mode'] == 'unknown': out.append(full)
+                  i += 1
+              if stack: raise SystemExit('direktif tidak seimbang')
+              return '\n'.join(out), changed
+
+          def main():
+              r = subprocess.run(['git', 'grep', '-lE', r'CONFIG_KSU|ksu_', '--', '*.c', '*.h'], capture_output=True, text=True)
+              files = r.stdout.split()
+              done = []
+              for f in files:
+                  t = open(f, encoding='utf-8', errors='surrogateescape').read()
+                  n, ch = process(t)
+                  if ch and n != t:
+                      open(f, 'w', encoding='utf-8', errors='surrogateescape').write(n); done.append(f)
+              print('berkas dibersihkan:', ' '.join(done) if done else '(tidak ada)')
+              # pemeriksaan akhir
+              bad = []
+              r = subprocess.run(['git', 'grep', '-nE', r'ksu_|CONFIG_KSU', '--', '*.c', '*.h'], capture_output=True, text=True)
+              for l in r.stdout.splitlines():
+                  body = l.split(':', 2)[2].strip() if l.count(':') >= 2 else l
+                  if body.startswith(('//', '/*', '*')): continue
+                  if 'susfs' in body.lower() or 'CONFIG_KSU_SUSFS' in body: continue
+                  bad.append(l)
+              if bad:
+                  print('::error::Masih ada hook/guard KernelSU lama di tree setelah pembersihan:')
+                  print('\n'.join(bad[:60])); sys.exit(1)
+              print('Tree bersih dari hook KernelSU lama')
+
+          if __name__ == '__main__':
+              main()
+          PYSTRIP
+          python3 /tmp/strip_ksu.py
+          echo "== Ringkasan perubahan =="
+          git diff --stat | tail -15 || true
+          git config user.name ci; git config user.email ci@local
+          git add -A; git diff --cached --quiet || git commit -q -m "Remove legacy in-tree KernelSU hooks"
+
+      - name: Set nama versi kernel (4.19.352-vorqen)
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          echo "== Versi di Makefile SEBELUM =="
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) ' Makefile
+          sed -i "s/^SUBLEVEL = .*/SUBLEVEL = ${KERNEL_SUBLEVEL}/" Makefile
+          echo "== Versi di Makefile SESUDAH =="
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) ' Makefile
+
+          # SUBLEVEL > 255 harus di-clamp pada LINUX_VERSION_CODE agar tidak meluap ke PATCHLEVEL.
+          # Source asli sudah di .325 (>255), jadi clamp ini seharusnya sudah ada. Cek saja.
+          grep -n -B1 -A4 'LINUX_VERSION_CODE' Makefile | head -20 || true
+          if ! grep -n -A4 'LINUX_VERSION_CODE' Makefile | grep -q '255'; then
+            echo "::warning::Clamp 255 pada LINUX_VERSION_CODE tidak terdeteksi, periksa Makefile"
+          fi
+
+          # .scmversion kosong: mencegah akhiran '+' / hash git otomatis dari setlocalversion,
+          # sehingga nama versi persis seperti yang diinginkan. Hapus baris ini jika ingin akhiran '+'.
+          : > .scmversion
+
+
+      - name: Setup BakaSU (Baka-SU/BakaSU, commit terbaru + gerbang fix SELinux)
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          retry() { local n; for n in 1 2 3 4 5; do "$@" && return 0; echo "::warning::percobaan $n/5 gagal: $*"; sleep $((n*15)); done; return 1; }
+          rm -rf KernelSU
+          # Clone PENUH (bukan --depth): dibutuhkan untuk cek commit fix SELinux di riwayat dan describe tag.
+          retry git clone -q "$KSU_REPO" KernelSU
+          retry git -C KernelSU fetch -q --tags --force || true
+          BR="$(git -C KernelSU symbolic-ref -q --short HEAD || true)"
+          echo "Branch bawaan repo: ${BR:-?}"
+          if [ -z "$KSU_REF" ]; then
+            KSU_REF_NOTE="ujung branch ${BR:-bawaan} (commit terbaru)"
+          elif git -C KernelSU rev-parse -q --verify "refs/tags/${KSU_REF}^{commit}" >/dev/null; then
+            git -C KernelSU checkout -q "refs/tags/${KSU_REF}"; KSU_REF_NOTE="tag ${KSU_REF}"
+          elif git -C KernelSU rev-parse -q --verify "${KSU_REF}^{commit}" >/dev/null; then
+            git -C KernelSU checkout -q --detach "${KSU_REF}"; KSU_REF_NOTE="commit ${KSU_REF}"
+          elif git -C KernelSU rev-parse -q --verify "origin/${KSU_REF}^{commit}" >/dev/null; then
+            git -C KernelSU checkout -q --detach "origin/${KSU_REF}"; KSU_REF_NOTE="branch ${KSU_REF}"
+          else
+            echo "== Tag terbaru di repo =="; git -C KernelSU tag --sort=-creatordate | sed -n '1,25p'
+            echo "== Commit terbaru =="; git -C KernelSU log -15 --format='%h %s'
+            echo "::error::'${KSU_REF}' bukan tag, commit, maupun branch di ${KSU_REPO}. Kosongkan ksu_ref (ujung branch) atau isi hash commit dari run Actions BakaSU."; exit 1
+          fi
+          BASE="$(git -C KernelSU rev-parse HEAD)"
+          TAG_NEAR="$(git -C KernelSU describe --tags --abbrev=0 2>/dev/null || echo bakasu)"
+          if [ -n "$KSU_REF" ] && git -C KernelSU rev-parse -q --verify "refs/tags/${KSU_REF}^{commit}" >/dev/null 2>&1; then
+            KSU_LABEL="$KSU_REF"
+          else
+            KSU_LABEL="${TAG_NEAR}-$(git -C KernelSU rev-parse --short=8 HEAD)"
+          fi
+          KSU_LABEL="$(printf '%s' "$KSU_LABEL" | tr -c 'A-Za-z0-9._-' '-')"
+          echo "== BakaSU di-checkout: ${KSU_LABEL} (${BASE:0:8}) [${KSU_REF_NOTE}] =="
+          echo "== 30 commit terakhir =="
+          git -C KernelSU log -30 --format='%h %ad %an | %s' --date=short
+
+          # --- Gerbang fix SELinux: commit "fix detection point caused by susfs skip commits" (AlexLiuDev233) harus ada di riwayat ---
+          # SUSFS melewati update latest_granting upstream; tanpa fix ini, cek /sys/fs/selinux/access di build SUSFS terdeteksi.
+          FIXC="$(git -C KernelSU log -i -F --grep="$KSU_SELINUX_FIX_SUBJECT" --format='%h %an | %s' HEAD | head -3)"
+          if [ -n "$FIXC" ]; then
+            FIXH="$(echo "$FIXC" | head -1 | cut -d' ' -f1)"
+            echo "OK      fix SELinux ada di riwayat: $FIXC"
+            git -C KernelSU show --stat --format='%h %s' "$FIXH" | head -20
+            SEL_NOTE="fix SELinux ${FIXH}"
+          elif [ "$KSU_REQUIRE_SELINUX_FIX" = "true" ]; then
+            echo "::error::Commit fix SELinux ('${KSU_SELINUX_FIX_SUBJECT}') TIDAK ada di riwayat ${KSU_LABEL}. Kosongkan ksu_ref (ujung branch) atau pakai commit yang lebih baru; atau matikan ksu_require_selinux_fix."; exit 1
+          else
+            echo "::warning::Commit fix SELinux tidak ditemukan di riwayat ${KSU_LABEL} (diizinkan lewat ksu_require_selinux_fix=false)"
+            SEL_NOTE="tanpa fix SELinux"
+          fi
+          # --- Gerbang fix selinux_hide (35287, 4ca505a): "re-add fallback for is_original_xxx failed" ---
+          # Tanpa ini, bila metadata simbol-asli gagal dibuat (mis. sepolicy diubah langsung oleh modul lain), selinux_hide gagal
+          # mengenali tipe/role/user asli dan penyamaran SELinux bisa bocor. Dicek lewat judul commit ATAU bukti di kode
+          # (ksu_*_is_original() mengembalikan int + -EAGAIN), supaya tetap benar bila commit di-squash/di-rebase.
+          HFIXC="$(git -C KernelSU log -i -F --grep="$KSU_SELINUX_HIDE_FIX_SUBJECT" --format='%h %an | %s' HEAD | head -3)"
+          HCODE=0
+          if grep -rqE 'int[[:space:]]+ksu_type_is_original' KernelSU/kernel/selinux/sepolicy.h KernelSU/kernel/selinux/sepolicy.c 2>/dev/null \
+             && grep -rqE 'return[[:space:]]+-EAGAIN' KernelSU/kernel/selinux/sepolicy.c 2>/dev/null; then HCODE=1; fi
+          if [ -n "$HFIXC" ] || [ "$HCODE" = 1 ]; then
+            [ -n "$HFIXC" ] && echo "OK      fix selinux_hide ada di riwayat: $HFIXC"
+            [ "$HCODE" = 1 ] && echo "OK      kode fix selinux_hide terdeteksi (ksu_*_is_original() -> int, fallback -EAGAIN)"
+            HFH="$(echo "$HFIXC" | head -1 | cut -d' ' -f1)"
+            SEL_NOTE="${SEL_NOTE}, selinux_hide fallback ${HFH:-(kode)}"
+          elif [ "$KSU_REQUIRE_SELINUX_FIX" = "true" ]; then
+            echo "::error::Fix selinux_hide ('${KSU_SELINUX_HIDE_FIX_SUBJECT}', 4ca505a) TIDAK ada di riwayat/kode ${KSU_LABEL}. Pakai ref yang lebih baru (default 903493e7c81f) atau kosongkan ksu_ref; atau matikan ksu_require_selinux_fix."; exit 1
+          else
+            echo "::warning::Fix selinux_hide tidak ditemukan di ${KSU_LABEL} (diizinkan lewat ksu_require_selinux_fix=false)"
+            SEL_NOTE="${SEL_NOTE}, tanpa fix selinux_hide"
+          fi
+          # --- Gerbang lapisan kompatibilitas selinux_hide (35292, 6a9851e): ksu_advance_original_types() ---
+          # Modul kernel lain (mis. YukiZygisk) memanggil fungsi ini untuk menerapkan perubahan original_symbols. Tanpanya panggilan
+          # mereka gagal dan perbaikan side-channel selinux_hide tidak bekerja. Dicek lewat judul commit ATAU definisi di kode.
+          CFIXC="$(git -C KernelSU log -i -F --grep="$KSU_SELINUX_COMPAT_SUBJECT" --format='%h %an | %s' HEAD | head -3)"
+          CCODE=0
+          if grep -qE '^bool[[:space:]]+ksu_advance_original_types[[:space:]]*\(' KernelSU/kernel/selinux/sepolicy.c 2>/dev/null; then CCODE=1; fi
+          if [ -n "$CFIXC" ] || [ "$CCODE" = 1 ]; then
+            [ -n "$CFIXC" ] && echo "OK      lapisan kompatibilitas selinux_hide ada di riwayat: $CFIXC"
+            [ "$CCODE" = 1 ] && echo "OK      kode ksu_advance_original_types() terdeteksi di sepolicy.c"
+            CFH="$(echo "$CFIXC" | head -1 | cut -d' ' -f1)"
+            SEL_NOTE="${SEL_NOTE}, ksu_advance_original_types ${CFH:-(kode)}"
+          elif [ "$KSU_REQUIRE_SELINUX_FIX" = "true" ]; then
+            echo "::error::ksu_advance_original_types ('${KSU_SELINUX_COMPAT_SUBJECT}', 6a9851e) TIDAK ada di riwayat/kode ${KSU_LABEL}. Pakai ref yang lebih baru (default 903493e7c81f) atau kosongkan ksu_ref; atau matikan ksu_require_selinux_fix."; exit 1
+          else
+            echo "::warning::ksu_advance_original_types tidak ditemukan di ${KSU_LABEL} (diizinkan lewat ksu_require_selinux_fix=false)"
+            SEL_NOTE="${SEL_NOTE}, tanpa ksu_advance_original_types"
+          fi
+          if git -C KernelSU log -i -F --grep='Allow logd to get root process attributes' --format='%h' HEAD | grep -q .; then
+            echo "OK      commit 'Allow logd to get root process attributes' (tiann#4019) ada"
+          else
+            echo "::warning::commit 'Allow logd to get root process attributes' tidak ada di riwayat ini"
+          fi
+          echo "== Commit terbaru yang menyentuh kernel/selinux =="
+          git -C KernelSU log -8 --format='%h %ad %an | %s' --date=short -- kernel/selinux || true
+
+          # --- Kecocokan driver <-> manager ---
+          # 1) UAPI: bandingkan header sisi kernel (KernelSU/kernel/...) dengan header userspace (di luar KernelSU/kernel/).
+          UAPI_K=""; UAPI_U=""
+          for f in $(grep -rlE 'KERNEL_SU_UAPI_VERSION' KernelSU --include='*.h' 2>/dev/null); do
+            v="$(grep -oE 'KERNEL_SU_UAPI_VERSION[^0-9]*[0-9]+' "$f" | grep -oE '[0-9]+$' | head -1)"
+            echo "UAPI: $f = ${v:-?}"
+            [ -n "$v" ] || continue
+            case "$f" in KernelSU/kernel/*) UAPI_K="${UAPI_K:-$v}" ;; *) UAPI_U="${UAPI_U:-$v}" ;; esac
+          done
+          echo "== UAPI: driver(kernel)=${UAPI_K:-?} manager/ksud(userspace)=${UAPI_U:-?} =="
+          if [ -n "$UAPI_K" ] && [ -n "$UAPI_U" ] && [ "$UAPI_K" != "$UAPI_U" ]; then
+            echo "::error::UAPI driver (${UAPI_K}) beda dengan manager/ksud (${UAPI_U}); manager tidak akan mau memakai driver ini."; exit 1
+          fi
+          # BakaSU baru: header UAPI hanya ada di KernelSU/uapi (dipakai bersama driver, ksud, dan manager), tidak ada salinan di kernel/.
+          if [ -z "$UAPI_K" ] && [ -n "$UAPI_U" ]; then
+            if grep -qE 'uapi' KernelSU/kernel/Kbuild KernelSU/kernel/Makefile 2>/dev/null \
+               || grep -rqE '#[[:space:]]*include[[:space:]]*[<"].*uapi/supercall\.h' KernelSU/kernel --include='*.c' --include='*.h' 2>/dev/null; then
+              UAPI_K="$UAPI_U"
+              echo "OK      UAPI bersama (KernelSU/uapi): driver, ksud, dan manager sama-sama v${UAPI_U}"
+            fi
+          fi
+          [ -n "$UAPI_K" ] || echo "::warning::header UAPI sisi-kernel tidak ditemukan; cek UAPI dilewati"
+
+          # 2) Tanda tangan: sertifikat APK BakaSU v4.2.0-rc3 (CN=ReSukiSU, size 0x377) harus dikenali driver.
+          if grep -rqiE "$KSU_MANAGER_CERT_SHA256" KernelSU/kernel 2>/dev/null; then
+            echo "OK      driver memuat sertifikat manager BakaSU (size ${KSU_MANAGER_CERT_SIZE}, sha256 ${KSU_MANAGER_CERT_SHA256:0:16}...)"
+          else
+            echo "::warning::sertifikat manager (sha256 ${KSU_MANAGER_CERT_SHA256:0:16}...) tidak tertanam di kernel/ BakaSU. Bila BakaSU memakai 'dynamic manager', manager harus didaftarkan lewat ksud/pengaturan; bila tidak, manager akan ditolak driver."
+          fi
+          if grep -rqF "$KSU_MANAGER_PKG" KernelSU/kernel 2>/dev/null; then
+            echo "OK      nama paket ${KSU_MANAGER_PKG} muncul di kernel/ BakaSU"
+          else
+            echo "(nama paket ${KSU_MANAGER_PKG} tidak muncul di kernel/; wajar bila driver hanya memeriksa tanda tangan)"
+          fi
+
+          # 3) Versi: samakan angka versi driver dengan versionCode manager (APK BakaSU v4.2.0-rc3 = 35300).
+          CODE="$KSU_VERSION_CODE"
+          case "$CODE" in ''|*[!0-9]*) echo "::error::ksu_version_code harus angka (dapat: '$CODE')"; exit 1 ;; esac
+          VPAT='(^|[[:space:]])(override[[:space:]]+)?KSU_VERSION[[:space:]]*[:?]?=|DKSU_VERSION='
+          VFILES="$(grep -rlE "$VPAT" KernelSU/kernel --include=Kbuild --include=Makefile --include='*.mk' 2>/dev/null || true)"
+          echo "== Definisi KSU_VERSION di BakaSU (SEBELUM) =="
+          for f in $VFILES; do echo "--- $f"; grep -nE "$VPAT" "$f"; done
+          # PENTING: tidak satu byte pun di KernelSU/ diubah dan tidak ada commit lokal. Sebelumnya Kbuild di-sed lalu di-commit
+          # ("ci: sync KSU_VERSION ..."); itu menghilangkan "-dirty" tetapi hash commit lokal itu (mis. c9a1065e) menjadi
+          # nama versi driver ("v4.2.0-rc3-c9a1065e"), bukan hash upstream. Sekarang repo KernelSU/ tetap persis commit upstream,
+          # sehingga nama versi driver = "${KSU_LABEL}" (TAG-HASH upstream) dan git tidak pernah dirty.
+          # Angka versi dipaksa lewat variabel baris-perintah make (KSU_VERSION=${CODE}); variabel baris-perintah mengalahkan
+          # "KSU_VERSION := ..." di Kbuild dan ikut ke sub-make lewat MAKEFLAGS. Langkah "Verifikasi versi" memastikan hasilnya.
+          DRV_FINAL="otomatis (dari git)"
+          if [ "$KSU_SYNC_VERSION" = "true" ]; then
+            DRV_FINAL="$CODE"
+            echo "KSU_MAKE_OVERRIDE=KSU_VERSION=${CODE}" >> "$GITHUB_ENV"
+            echo "::notice::Versi driver dipaksa ${CODE} lewat make KSU_VERSION=${CODE} (tanpa mengubah/commit apa pun di KernelSU/)"
+          fi
+          [ "$(git -C KernelSU rev-parse HEAD)" = "$BASE" ] \
+            || { echo "::error::HEAD KernelSU/ bukan commit upstream ${BASE:0:8}"; exit 1; }
+          DIRTY_TRACKED="$(git -C KernelSU status --porcelain --untracked-files=no)"
+          if [ -n "$DIRTY_TRACKED" ]; then
+            echo "$DIRTY_TRACKED"; echo "::error::Repo KernelSU/ tidak bersih; versi driver akan tampil -dirty"; exit 1
+          fi
+          echo "OK      KernelSU/ = ${KSU_LABEL} (${BASE:0:8}), bersih, tanpa commit lokal"
+          {
+            echo "KSU_MGR_CODE=${CODE}"
+            echo "KSU_DRV_VERSION=${DRV_FINAL}"
+            echo "KSU_LABEL=${KSU_LABEL}"
+            echo "KSU_COMMIT=${BASE}"
+            echo "KSU_SEL_NOTE=${SEL_NOTE}"
+            echo "KSU_HOOK_SYM=KSU_SUSFS"
+          } >> "$GITHUB_ENV"
+
+          test -d KernelSU/kernel
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q 'kernelsu' drivers/Makefile \
+            || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig \
+            || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          test -L drivers/kernelsu
+          test -f drivers/kernelsu/Kconfig
+          { test -f drivers/kernelsu/Makefile || test -f drivers/kernelsu/Kbuild; } \
+            || { echo "::error::drivers/kernelsu tidak punya Makefile maupun Kbuild"; ls drivers/kernelsu | head -40; exit 1; }
+          echo "== Opsi Kconfig BakaSU =="
+          grep -RhE '^[[:space:]]*config ' KernelSU/kernel --include='Kconfig*' || true
+          echo "::notice::BakaSU ${KSU_LABEL} (commit ${BASE:0:8}), ${SEL_NOTE}. Driver v${DRV_FINAL} UAPI ${UAPI_K:-?}; manager: APK BakaSU v4.2.0-rc3 (versionCode ${CODE})."
+
+          # ---------------------------------------------------------------------------
+          # Tree liyafe1997 membawa hook sumber bawaan (gaya KernelSU lama) di fs/, kernel/, drivers/, dst.
+          # xxKSU memasang hook sendiri (LSM + branch-link / syscall-table), jadi hook lama tree harus tidak ikut dikompilasi:
+          # semua guard CONFIG_KSU di file C/H milik tree dialihkan. git grep hanya memeriksa file milik tree
+          # (KernelSU/ dan NoMount/ belum di-track, dan symlink tidak diikuti).
+          # ---------------------------------------------------------------------------
+          TREE_HOOK_FILES="$(git grep -lE 'CONFIG_KSU|ksu_' -- '*.c' '*.h' || true)"
+          echo "== File tree yang menyebut KSU =="
+          echo "${TREE_HOOK_FILES:-(tidak ada)}"
+          if [ -n "$TREE_HOOK_FILES" ]; then
+            echo "== Baris KSU di file tree (SEBELUM) =="
+            git grep -nE 'CONFIG_KSU|ksu_' -- $TREE_HOOK_FILES | head -80 || true
+            perl -pi -e 's/^(\s*#\s*(?:if|ifdef|ifndef|elif)\b.*?)\bCONFIG_KSU\b/$1CONFIG_KSU_TREE_HOOK_DISABLED/' $TREE_HOOK_FILES
+            echo "== Guard yang dialihkan =="
+            git grep -c 'CONFIG_KSU_TREE_HOOK_DISABLED' -- $TREE_HOOK_FILES || true
+          fi
+          echo "== Sisa referensi KSU di file tree (SESUDAH, di luar guard yang dialihkan) =="
+          git grep -nE 'CONFIG_KSU\b|ksu_' -- '*.c' '*.h' | grep -v 'CONFIG_KSU_TREE_HOOK_DISABLED' | head -60 || true
+
+          echo "::notice::Hook sumber tree dinonaktifkan; BakaSU ${KSU_REF} @ ${KSU_COMMIT:0:8} memakai hooknya sendiri (SUSFS Inline Hook)"
+
+      - name: Pastikan SUSFS bawaan BakaSU lengkap (tanpa patch sisi-KernelSU eksternal)
+        if: ${{ env.SUSFS_ENABLE == 'true' }}
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          # Patch 10 (tiann) dan patch 11 (yapixel/xxKSU) TIDAK dipakai lagi. Sisi-KernelSU SUSFS sudah ada di dalam BakaSU
+          # (kernel/Kconfig, feature/sucompat.c, feature/selinux_hide/*, runtime/*), dan dijaga mengikuti simonpunk oleh
+          # commit BakaSU sendiri ("sync with latest susfs", "fix detection point caused by susfs skip commits").
+          grep -RqE '^[[:space:]]*config[[:space:]]+KSU_SUSFS[[:space:]]*$' KernelSU/kernel --include='Kconfig*' \
+            || { echo "::error::BakaSU ${KSU_LABEL} tidak punya opsi KSU_SUSFS di Kconfig-nya. Pakai ref BakaSU yang memuat SUSFS."; exit 1; }
+          MISS=""
+          for o in $SUSFS_OPTS; do
+            grep -RqE "^[[:space:]]*config[[:space:]]+${o}[[:space:]]*\$" KernelSU/kernel --include='Kconfig*' || MISS="$MISS $o"
+          done
+          [ -z "$MISS" ] || { echo "::error::opsi SUSFS ini tidak ada di Kconfig BakaSU ${KSU_LABEL}:${MISS}"; exit 1; }
+          echo "SUSFS_GLUE=bawaan-BakaSU+hook-Jack" >> "$GITHUB_ENV"
+          echo "::notice::Semua opsi SUSFS ada di Kconfig BakaSU ${KSU_LABEL}; tidak ada patch sisi-KernelSU eksternal."
+
+      - name: Cek kecocokan manager vs driver BakaSU
+        working-directory: kernel_source
+        run: |
+          set +e
+          echo "Sumber         : ${KSU_REPO} @ ${KSU_LABEL} (${KSU_COMMIT:0:8})"
+          echo "Versi driver   : ${KSU_MGR_CODE} (sinkron manager: ${KSU_SYNC_VERSION}), hook: SUSFS Inline Hook (CONFIG_KSU_SUSFS)"
+          echo "Manager        : pasang APK BakaSU v4.2.0-rc3 (versionCode ${KSU_VERSION_CODE}) dari https://github.com/Baka-SU/BakaSU/releases"
+          echo "NoMount        : kernel ${NOMOUNT_VERSION} butuh metamodule NoMount ${NOMOUNT_VERSION} (update bersamaan, lalu reboot)"
+          exit 0
+
+      - name: Setup SUSFS (patch kernel 4.19 v2.4.0)
+        if: env.SUSFS_ENABLE == 'true'
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+
+          # Patch diambil lewat git (di-pin ke commit), bukan URL raw.
+          rm -rf /tmp/susfs-src && mkdir -p /tmp/susfs-src
+          git -C /tmp/susfs-src init -q
+          git -C /tmp/susfs-src remote add origin "$SUSFS_PATCH_REPO"
+          git -C /tmp/susfs-src fetch -q --depth 1 origin "${SUSFS_PATCH_COMMIT:-HEAD}"
+          git -C /tmp/susfs-src checkout -q FETCH_HEAD
+          SUSFS_PATCH_COMMIT="$(git -C /tmp/susfs-src rev-parse HEAD)"
+          echo "SUSFS_PATCH_COMMIT=${SUSFS_PATCH_COMMIT}" >> "$GITHUB_ENV"
+          echo "== Commit patch Jack: ${SUSFS_PATCH_COMMIT} =="
+          # Patch kernel-side TIDAK diambil dari clone: commit 4b0766b (sha eee7b1bb) belum punya CMD_SUSFS_SET_SUS_PATH_UID_FILTER
+          # yang dipakai supercall/dispatch.c BakaSU (build gagal: "use of undeclared identifier"). Dipakai patch Jack terbaru
+          # (susfs_patch_to_4_19 (8), sha256 2b8993e6...) yang tertanam di bawah. Clone Jack tetap dipakai untuk skrip hook inline.
+          mkdir -p /tmp/susfs-patch
+          PATCH_FILE="/tmp/susfs-patch/susfs_patch_to_4.19.patch"
+          base64 -d <<'B64' | xz -dc > "$PATCH_FILE"
+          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
+          AAAABFla
+          B64
+          test -s "$PATCH_FILE" || { echo "::error::patch SUSFS tertanam gagal diekstrak"; exit 1; }
+          grep -m1 'define SUSFS_VERSION' "$PATCH_FILE" || true
+          PATCH_SHA="$(sha256sum "$PATCH_FILE" | cut -d' ' -f1)"
+          echo "sha256 patch: ${PATCH_SHA}"
+          if [ "$PATCH_SHA" != "$SUSFS_PATCH_SHA256_EXPECT" ]; then
+            echo "::error::sha256 patch tertanam (${PATCH_SHA:0:12}) tidak sama dengan yang diharapkan (${SUSFS_PATCH_SHA256_EXPECT:0:12})"; exit 1
+          fi
+          grep -q 'define SUSFS_VERSION "v2.4' "$PATCH_FILE" \
+            || echo "::warning::Patch bukan v2.4.x; sisi KernelSU di bawah disusun untuk v2.4.0"
+          grep -q '^+++ b/fs/susfs.c' "$PATCH_FILE" \
+            || { echo "::error::bukan patch SUSFS kernel (fs/susfs.c tidak ada)"; exit 1; }
+
+          # Patch tidak boleh membawa hook inline ksu_handle_* (xxKSU memasang hook sendiri). Baris komentar diabaikan.
+          INLINE_HOOKS="$(grep -E '^\+' "$PATCH_FILE" | grep -vE '^\+[[:space:]]*(//|/\*|\*)' | grep -cE 'ksu_handle_' || true)"
+          if [ "${INLINE_HOOKS:-0}" -gt 0 ]; then
+            echo "::warning::patch SUSFS memuat ${INLINE_HOOKS} baris hook inline ksu_handle_*; bisa bentrok dengan mode hook ${KSU_HOOK_MODE}"
+          fi
+
+          # Gerbang: tanpa sisi SUSFS di driver, fs/susfs.c gagal di-link dan CONFIG_KSU_SUSFS* tidak pernah ada.
+          grep -rqs 'susfs_is_current_ksu_domain' KernelSU/kernel && grep -qs 'KSU_SUSFS' KernelSU/kernel/Kconfig \
+            || { echo "::error::Driver tidak membawa sisi SUSFS"; exit 1; }
+
+          # Tata letak driver KernelSU (diagnosis)
+          echo "== Referensi SUSFS di driver =="
+          grep -rln 'susfs' KernelSU/kernel 2>/dev/null | head -20 || echo "(tidak ada)"
+          echo "== Kconfig KSU_SUSFS =="
+          grep -n 'config KSU_SUSFS' KernelSU/kernel/Kconfig | head -30 || echo "(tidak ada)"
+
+          # Terapkan patch. Hunk yang gagal karena konteks include tree ini berbeda (cmdline.c, task_mmu.c, namespace.c, super.c) dibenahi di bawah.
+          patch -p1 -f -s --no-backup-if-mismatch < "$PATCH_FILE" > /tmp/susfs-apply.log 2>&1 || true
+          echo "== Hunk gagal (hunk sukses/offset/fuzz tidak dicetak lagi) =="
+          grep -E 'FAILED|Reversed|malformed|can.t find file' /tmp/susfs-apply.log || echo "(tidak ada)"
+          REJ="$(find . -name '*.rej' -not -path './out/*' | sort)"
+          if [ -n "$REJ" ]; then
+            echo "== File .rej =="; echo "$REJ"
+            OTHER="$(echo "$REJ" | grep -v -x -e './fs/proc/task_mmu.c.rej' -e './fs/proc/cmdline.c.rej' -e './fs/namespace.c.rej' -e './fs/super.c.rej' || true)"
+            # Tree ini bisa punya konteks fs/namespace.c & fs/super.c yang berbeda dari patch. Hanya hunk include/extern dan
+            # vfs_kern_mount() yang boleh gagal; keduanya dipasang ulang oleh fallback di bawah. Hunk lain = berhenti.
+            [ ! -f fs/namespace.c.rej ] || [ "$(grep -c '^@@' fs/namespace.c.rej)" -le 2 ] \
+              || OTHER="$OTHER ./fs/namespace.c.rej(>2 hunk)"
+            [ ! -f fs/super.c.rej ] || [ "$(grep -c '^@@' fs/super.c.rej)" -le 1 ] \
+              || OTHER="$OTHER ./fs/super.c.rej(>1 hunk)"
+            if [ -n "$OTHER" ]; then
+              for r in $REJ; do echo "----- $r"; cat "$r"; done
+              echo "::error::Ada hunk SUSFS gagal selain task_mmu.c / cmdline.c / (hunk include & vfs_kern_mount di namespace.c, include di super.c) (lihat .rej di atas)"
+              exit 1
+            fi
+          fi
+
+          python3 - <<'PY'
+          import os
+          def edit(path, fn):
+              s = open(path, encoding='utf-8').read()
+              n = fn(s)
+              if n != s:
+                  open(path, 'w', encoding='utf-8').write(n)
+                  print("diperbaiki:", path)
+              else:
+                  print("tidak perlu diubah:", path)
+
+          def need(s, anchor, path):
+              if anchor not in s:
+                  raise SystemExit("::error::anchor tidak ada di %s: %r" % (path, anchor))
+
+          # fs/proc/task_mmu.c: include susfs_def.h (hunk include gagal karena konteks berbeda)
+          def task_mmu(s):
+              if 'susfs_def.h' in s:
+                  return s
+              a = '#include <asm/elf.h>\n'
+              need(s, a, 'fs/proc/task_mmu.c')
+              blk = ('#if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n'
+                     '#include <linux/susfs_def.h>\n'
+                     '#endif // #if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n\n')
+              return s.replace(a, blk + a, 1)
+          edit('fs/proc/task_mmu.c', task_mmu)
+
+          # fs/proc/cmdline.c: spoof cmdline (hunk gagal karena tree ini punya blok INITRAMFS_IGNORE_SKIP_FLAG)
+          def cmdline(s):
+              if 'susfs_spoof_cmdline_or_bootconfig' in s:
+                  return s
+              a = 'static int cmdline_proc_show(struct seq_file *m, void *v)\n{\n'
+              need(s, a, 'fs/proc/cmdline.c')
+              decl = ('#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n'
+                      'extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;\n'
+                      'extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);\n'
+                      '#endif\n\n')
+              body = ('#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n'
+                      '\tif (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {\n'
+                      '\t\tsusfs_spoof_cmdline_or_bootconfig(m);\n'
+                      '\t\tseq_putc(m, \'\\n\');\n'
+                      '\t\treturn 0;\n'
+                      '\t}\n'
+                      '#endif\n')
+              return s.replace(a, decl + a + body, 1)
+          edit('fs/proc/cmdline.c', cmdline)
+
+          # fs/stat.c memakai susfs_is_current_app_uid() dan STATX_SUS_KSTAT, tetapi tidak meng-include susfs_def.h
+          def stat_c(s):
+              if 'susfs_def.h' in s:
+                  return s
+              a = '#include <asm/unistd.h>\n'
+              need(s, a, 'fs/stat.c')
+              return s.replace(a, a + '#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n#include <linux/susfs_def.h>\n#endif\n', 1)
+          edit('fs/stat.c', stat_c)
+
+          # fs/notify/fdinfo.c: show_fdinfo() memanggil show(m, mark, f) untuk semua callback, jadi fanotify_fdinfo
+          # juga harus menerima argumen ketiga. (mount.h sudah di-include lewat fsnotify.h dan tidak punya include guard.)
+          def fdinfo_c(s):
+              if 'fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark, struct file *file)' in s:
+                  return s   # sudah dibawa patch Jack
+              old = 'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)\n{'
+              new = ('#if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_SUS_KSTAT)\n'
+                     'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark, struct file *file)\n'
+                     '#else\n'
+                     'static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)\n'
+                     '#endif\n{')
+              need(s, old, 'fs/notify/fdinfo.c')
+              return s.replace(old, new, 1)
+          edit('fs/notify/fdinfo.c', fdinfo_c)
+
+          # fs/namespace.c: di branch 'back' hunk include/extern dan vfs_kern_mount() gagal karena konteks berbeda.
+          # Pasang ulang dengan anchor longgar (isi sama dengan hunk aslinya).
+          def namespace_c(s):
+              import re
+              inc = '#include "internal.h"\n'
+              if 'linux/susfs_def.h' not in s:
+                  need(s, inc, 'fs/namespace.c')
+                  s = s.replace(inc, inc + '#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif // #ifdef CONFIG_KSU_SUSFS\n', 1)
+              if 'extern bool susfs_is_current_ksu_domain' not in s:
+                  a = '#endif // #ifdef CONFIG_KSU_SUSFS\n'
+                  i = s.index('linux/susfs_def.h')
+                  j = s.index(a, i) + len(a)
+                  s = s[:j] + ('\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+                               'extern bool susfs_is_current_ksu_domain(void);\n'
+                               'extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n'
+                               '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n') + s[j:]
+              if '#define CL_COPY_MNT_NS' not in s:
+                  a = '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+                  i = s.index('extern bool susfs_is_current_ksu_domain')
+                  j = s.index(a, i)
+                  s = s[:j] + '#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */\n' + s[j:]
+              if 'bypass_orig_flow' not in s:
+                  m = re.search(r'^vfs_kern_mount\(', s, re.M)
+                  if not m:
+                      raise SystemExit("::error::vfs_kern_mount() tidak ditemukan di fs/namespace.c")
+                  m2 = re.compile(r'^\tmnt = alloc_vfsmnt\(([^;\n]*)\);\n', re.M).search(s, m.end(), m.end() + 2000)
+                  if not m2:
+                      print(s[m.start():m.start() + 1200])
+                      raise SystemExit("::error::anchor 'mnt = alloc_vfsmnt(...)' tidak ada di vfs_kern_mount() (lihat isi fungsi di atas)")
+                  pre = ('#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+                         '\t// - We will just stop checking for ksu process if /sdcard/Android is accessible,\n'
+                         '\t//   for the sake of performance\n'
+                         '\tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {\n'
+                         '\t\tif (susfs_is_current_ksu_domain()) {\n'
+                         '\t\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt(name ?:"none");\n'
+                         '\t\t\tgoto bypass_orig_flow;\n'
+                         '\t\t}\n'
+                         '\t}\n'
+                         '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n')
+                  post = ('\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+                          'bypass_orig_flow:\n'
+                          '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n')
+                  s = s[:m2.start()] + pre + m2.group(0) + post + s[m2.end():]
+              return s
+          edit('fs/namespace.c', namespace_c)
+
+          # fs/super.c: hunk include/extern gagal di branch 'back'
+          def super_c(s):
+              inc = '#include "internal.h"\n'
+              if 'linux/susfs_def.h' in s and 'extern bool susfs_is_current_ksu_domain' in s:
+                  return s
+              need(s, inc, 'fs/super.c')
+              pre = '' if 'linux/susfs_def.h' in s else '#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif // #ifdef CONFIG_KSU_SUSFS\n'
+              post = '' if 'extern bool susfs_is_current_ksu_domain' in s else (
+                  '\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+                  'extern bool susfs_is_current_ksu_domain(void);\n'
+                  'extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n'
+                  '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n')
+              return s.replace(inc, pre + inc + post, 1)
+          edit('fs/super.c', super_c)
+
+          # fs/susfs.c: patch Jack membawa filter prioritas tetapi tidak mencantumkannya di susfs_get_enabled_features(),
+          # sehingga manager (BRENE) tidak menampilkan PRIORITY_UID_FILTER. Tambahkan entri sesudah blok fitur terakhir.
+          def features_c(s):
+              if 'CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER' in s:
+                  return s
+              i = s.find('void susfs_get_enabled_features(')
+              if i == -1:
+                  raise SystemExit("::error::susfs_get_enabled_features() tidak ada di fs/susfs.c")
+              a = '\n\tinfo->err = 0;\nout_copy_to_user:'
+              j = s.find(a, i)
+              if j == -1:
+                  raise SystemExit("::error::titik sisip 'info->err = 0; out_copy_to_user' tidak ada di susfs_get_enabled_features()")
+              blk = ('#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n'
+                     '\tinfo->err = copy_config_to_buf("CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\\n", buf_ptr, &copied_size, SUSFS_ENABLED_FEATURES_SIZE);\n'
+                     '\tif (info->err) goto out_copy_to_user;\n'
+                     '\tbuf_ptr = info->enabled_features + copied_size;\n'
+                     '#endif\n')
+              return s[:j] + '\n' + blk.rstrip('\n') + s[j:]
+          edit('fs/susfs.c', features_c)
+
+          # Meniru susfs4ksu upstream (simonpunk, commit aa61fe06 "Make priority_uid_filter as new feature"): hook di
+          # kernel/sys.c dan block/ioprio.c dijaga CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER, bukan CONFIG_KSU_SUSFS, sehingga
+          # fitur bisa dihidupkan/dimatikan saat kompilasi. Patch Jack belum mengikuti perubahan itu. Idempotent: dilewati
+          # jika patch sudah memakai guard baru. Hanya baris guard plain CONFIG_KSU_SUSFS yang diganti; guard lain
+          # (mis. CONFIG_KSU_SUSFS_SPOOF_UNAME di sys.c) tidak tersentuh karena dicocokkan sampai akhir baris.
+          def prio_gate(s):
+              if 'susfs_is_priority_uid_filtered' not in s or 'CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER' in s:
+                  return s
+              return (s.replace('#ifdef CONFIG_KSU_SUSFS\n', '#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n')
+                       .replace('#endif // #ifdef CONFIG_KSU_SUSFS\n', '#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n'))
+          for _f in ('kernel/sys.c', 'block/ioprio.c', 'fs/ioprio.c'):
+              if os.path.exists(_f):
+                  edit(_f, prio_gate)
+
+          PY
+          find . -name '*.rej' -not -path './out/*' -delete
+
+          # susfs_is_priority_uid_filtered (getpriority uid filter / "hide_third_party_apps", CMD 0x60030):
+          # patch Jack >= 38bbbd5 (30 Okt 2026) membawanya NATIVE: definisi di fs/susfs.c, hook di kernel/sys.c
+          # (setpriority/getpriority) dan block/ioprio.c (ioprio_set/ioprio_get). Tidak ada hook manual dan tidak ada stub lagi.
+          # Bila SUSFS_PATCH_COMMIT diturunkan ke commit lama, pemeriksaan di bawah berhenti dengan pesan yang jelas.
+
+          test -f fs/susfs.c
+          test -f include/linux/susfs.h
+          test -f include/linux/susfs_def.h
+          grep -q 'susfs.o' fs/Makefile
+          grep -q 'susfs_def.h' fs/proc/task_mmu.c
+          grep -q 'susfs_spoof_cmdline_or_bootconfig' fs/proc/cmdline.c
+          grep -q 'bypass_orig_flow' fs/namespace.c
+          grep -q 'linux/susfs_def.h' fs/namespace.c
+          grep -q 'linux/susfs_def.h' fs/super.c
+          # Filter prioritas native dari patch Jack: definisi + 3 baris (1 extern + 2 pemakaian) di sys.c dan ioprio.
+          grep -qE '^bool susfs_is_priority_uid_filtered\(' fs/susfs.c \
+            || { echo "::error::fs/susfs.c tidak mendefinisikan susfs_is_priority_uid_filtered. SUSFS_PATCH_COMMIT (${SUSFS_PATCH_COMMIT}) lebih lama dari 38bbbd5 (30 Okt 2026); kosongkan pin atau naikkan."; exit 1; }
+          IOPRIO_F="$(git grep -l 'SYSCALL_DEFINE3(ioprio_set' -- '*.c' | head -1 || true)"
+          [ -n "$IOPRIO_F" ] || { echo "::error::SYSCALL_DEFINE3(ioprio_set,...) tidak ditemukan di tree ini"; exit 1; }
+          [ "$(grep -c 'susfs_is_priority_uid_filtered' kernel/sys.c)" -ge 3 ] \
+            || { echo "::error::hook priority-uid-filter di kernel/sys.c tidak dibawa patch (harusnya 1 extern + 2 pemakaian)"; grep -n 'susfs_is_priority_uid_filtered' kernel/sys.c; exit 1; }
+          [ "$(grep -c 'susfs_is_priority_uid_filtered' "$IOPRIO_F")" -ge 3 ] \
+            || { echo "::error::hook priority-uid-filter di ${IOPRIO_F} tidak dibawa patch (harusnya 1 extern + 2 pemakaian)"; grep -n 'susfs_is_priority_uid_filtered' "$IOPRIO_F"; exit 1; }
+          [ "$(grep -c 'CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER' kernel/sys.c)" -ge 6 ] \
+            && [ "$(grep -c 'CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER' "$IOPRIO_F")" -ge 6 ] \
+            || { echo "::error::guard CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER tidak terpasang lengkap di kernel/sys.c / ${IOPRIO_F}"; exit 1; }
+          echo "::notice::SUSFS kernel 4.19 v2.4.0 (patch Jack tertanam sha ${SUSFS_PATCH_SHA256_EXPECT:0:8}) terpasang, termasuk filter prioritas native (sys.c, ${IOPRIO_F}, fs/susfs.c)"
+
+      - name: Pastikan semua CMD_SUSFS_* dan fungsi SUSFS yang dipakai driver BakaSU tersedia
+        if: ${{ env.SUSFS_ENABLE == 'true' }}
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          # Hemat build 30 menit: driver BakaSU (supercall/dispatch.c, dll.) harus menemukan semua CMD_SUSFS_* di include/linux/susfs_def.h.
+          HDRS="include/linux/susfs_def.h include/linux/susfs.h"
+          MISS=0
+          for c in $(grep -rhoE '\bCMD_SUSFS_[A-Z0-9_]+' KernelSU/kernel | sort -u); do
+            if grep -qE "#[[:space:]]*define[[:space:]]+${c}\b" $HDRS; then :; else echo "::error::${c} dipakai driver BakaSU tetapi tidak didefinisikan oleh patch SUSFS"; MISS=1; fi
+          done
+          echo "== Fungsi susfs_* yang dipanggil driver tetapi tidak dideklarasikan di header kernel (informasi) =="
+          for f in $(grep -rhoE '\bsusfs_[a-z0-9_]+[[:space:]]*\(' KernelSU/kernel | tr -d ' (' | sort -u); do
+            grep -qE "\b${f}\b" $HDRS && continue
+            grep -rqE "^[A-Za-z_][A-Za-z0-9_ \*]*[[:space:]\*]${f}[[:space:]]*\(" KernelSU/kernel && continue
+            echo "::warning::${f}() dipanggil driver tetapi tidak ada di header SUSFS kernel maupun didefinisikan di driver"
+          done
+          [ "$MISS" = 0 ] || exit 1
+          echo "::notice::Semua CMD_SUSFS_* yang dipakai driver BakaSU tersedia di patch SUSFS"
+
+      - name: Pasang hook inline SUSFS (Jack susfs_inline_hook_patches.sh)
+        if: ${{ env.SUSFS_ENABLE == 'true' }}
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          # BakaSU mode "SUSFS Inline Hook" memeriksa saat kompilasi (kernel/tools/inline_hook_check.mk) bahwa sumber kernel punya
+          # hook ksu_handle_* di sys.c, exec.c, open.c, read_write.c, stat.c, reboot.c, input.c. Patch kernel-side Jack
+          # (susfs_patch_to_4.19.patch, step sebelumnya) hanya membawa SUSFS-nya; hook itu dipasang skrip Jack ini,
+          # dari clone yang SAMA (/tmp/susfs-src) yang sudah dipakai step "Setup SUSFS (patch kernel 4.19 v2.4.0)".
+          S="/tmp/susfs-src/${SUSFS_INLINE_HOOK_PATH}"
+          [ -s "$S" ] || { echo "::error::${SUSFS_INLINE_HOOK_PATH} tidak ada di clone Jack (/tmp/susfs-src); cek apakah repo masih membawa skrip ini"; exit 1; }
+          echo "Skrip hook Jack: sha256 $(sha256sum "$S" | cut -c1-16) (JackA1ltman/NonGKI_Kernel_Build_2nd @ ${SUSFS_PATCH_COMMIT:0:8})"
+          [ -d drivers/kernelsu ] || { echo "::error::drivers/kernelsu belum ada; BakaSU harus sudah di-setup sebelum hook dipasang (skrip Jack membaca drivers/kernelsu)"; exit 1; }
+          bash "$S" 2>&1 | tee /tmp/jack-hooks.log
+          grep -q 'patch failed for unknown reasons' /tmp/jack-hooks.log \
+            && { echo "::error::skrip hook Jack gagal memasang sebagian hook (lihat baris '[-] ... patch failed' di atas)"; exit 1; } || true
+
+          # --- Penyesuaian ke BakaSU terbaru (tanda tangan fungsi di driver, bukan di skrip Jack) ---
+          # 1) ksu_handle_sys_read di BakaSU menerima (fd, &buf, &count); skrip Jack masih memanggil dengan (fd) saja.
+          sed -i 's/^extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd);$/extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);/' fs/read_write.c
+          sed -i 's/^\([[:space:]]*\)ksu_handle_sys_read(fd);$/\1ksu_handle_sys_read(fd, \&buf, \&count);/' fs/read_write.c
+          ! grep -qE 'ksu_handle_sys_read\(fd\)' fs/read_write.c \
+            || { echo "::error::fs/read_write.c masih memanggil ksu_handle_sys_read(fd) (tanda tangan lama)"; grep -n 'ksu_handle_sys_read' fs/read_write.c; exit 1; }
+          # 2) Pesan log setresuid: skrip Jack menulis "\\n" (backslash literal) di dalam string C.
+          sed -i 's/ksu_handle_setresuid()\\\\n/ksu_handle_setresuid()\\n/' kernel/sys.c
+
+          # --- Verifikasi: sama dengan yang diperiksa BakaSU saat kompilasi (gagal di sini = hemat build 30 menit) ---
+          chk() { grep -q "$1" "$2" && echo "OK      $1 di $2" || { echo "::error::hook $1 tidak ada di $2"; BAD=1; }; }
+          BAD=0
+          chk ksu_handle_setresuid          kernel/sys.c
+          chk ksu_handle_execveat           fs/exec.c
+          chk ksu_handle_faccessat          fs/open.c
+          chk ksu_handle_sys_read           fs/read_write.c
+          chk ksu_handle_stat               fs/stat.c
+          chk ksu_handle_vfs_fstat          fs/stat.c
+          chk ksu_handle_sys_reboot         kernel/reboot.c
+          chk ksu_handle_input_handle_event drivers/input/input.c
+          # hook lama yang ditolak BakaSU
+          for p in "ksu_vfs_read_hook fs/read_write.c" "ksu_input_hook drivers/input/input.c" "ksu_execveat_hook fs/exec.c" \
+                   "ksu_init_rc_hook fs/read_write.c" "ksu_init_rc_hook fs/stat.c"; do
+            set -- $p
+            if grep -wq "$1" "$2"; then echo "::error::hook lama '$1' masih ada di $2 (ditolak BakaSU)"; BAD=1; fi
+          done
+          # tidak boleh ada fallback 'manual hook' yang mengubah mode kompilasi BakaSU
+          grep -wn 'CONFIG_KSU_MANUAL_HOOK' kernel/sys.c fs/exec.c fs/open.c fs/read_write.c fs/stat.c kernel/reboot.c drivers/input/input.c \
+            && echo "::warning::ada guard CONFIG_KSU_MANUAL_HOOK di sumber kernel (BakaSU akan memperingatkan)" || true
+          [ "$BAD" = 0 ] || exit 1
+          echo "== Ringkasan perubahan hook =="
+          git diff --stat -- kernel/sys.c fs/exec.c fs/open.c fs/read_write.c fs/stat.c kernel/reboot.c drivers/input/input.c security/ | tail -12
+          echo "::notice::Hook SUSFS inline (Jack) terpasang dan lolos pemeriksaan setara inline_hook_check.mk BakaSU"
+
+      - name: Verifikasi SELinux BakaSU (hook SUSFS + jejak fix)
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          D=drivers/kernelsu/selinux
+          [ -d "$D" ] || { F="$(find KernelSU/kernel -name rules.c -path '*selinux*' | head -1)"; D="$(dirname "$F")"; }
+          echo "== Direktori SELinux BakaSU: $D =="; ls "$D" || true
+          echo "== Titik seqno / latest_granting / reset cache =="
+          grep -rnE 'latest_granting|reset_avc_cache|avc_ss_reset|selinux_status' "$D" | head -30 || true
+          grep -rqE 'latest_granting|reset_avc_cache' "$D" \
+            || echo "::warning::tidak ada penanganan latest_granting/reset_avc_cache di $D (struktur BakaSU berbeda dari dugaan, cek log di atas)"
+          echo "== selinux_hide =="
+          SH="$(find KernelSU/kernel -name 'selinux_hide*' | head -3)"
+          if [ -n "$SH" ]; then echo "OK      $SH"; else echo "::warning::berkas selinux_hide tidak ditemukan di BakaSU (fitur bisa berada di tempat lain)"; fi
+          if [ "$SUSFS_ENABLE" = "true" ]; then
+            case "${SUSFS_GLUE:-no}" in
+              bawaan*)
+                grep -rqE 'susfs_add_sus_type' drivers/kernelsu/ 2>/dev/null || echo "::warning::driver BakaSU tidak memanggil susfs_add_sus_type (SUS_TYPE bisa tidak terisi)"
+                grep -rqE '\bsusfs_init[[:space:]]*\(' drivers/kernelsu/ 2>/dev/null || echo "::warning::driver BakaSU tidak memanggil susfs_init()" ;;
+              *) echo "SUSFS sisi-KernelSU tidak terpasang: pemeriksaan hook SUSFS dilewati" ;;
+            esac
+          fi
+          echo "::notice::SELinux BakaSU diperiksa (${KSU_SEL_NOTE})"
+
+      - name: Diagnosis SELinux / DirtySepolicy BakaSU + SUSFS (informasi, tidak menggagalkan build)
+        working-directory: kernel_source
+        run: |
+          set +e
+          # Penyamaran SELinux BakaSU ("Hide SELinux modifications" / selinux_hide) dan penanda tipe sepolicy
+          # (susfs_add_sus_type, BakaSU PR #648) adalah perilaku DRIVER; tidak ada saklar build-time yang harus
+          # dinyalakan di sini. Langkah ini hanya MEMBUKTIKAN lewat log apakah build ini memuatnya.
+          D=drivers/kernelsu
+          echo "== BakaSU ${KSU_LABEL} (${KSU_COMMIT:0:12}) =="
+          echo "== 1) Commit penyamaran SELinux/sepolicy di riwayat =="
+          for pat in 'fix detection point caused by susfs skip commits' 'fix regression of more than one sid target one context'; do
+            R="$(git -C KernelSU log -i --grep="$pat" --format='%h %s' HEAD | head -1)"
+            if [ -n "$R" ]; then echo "OK      $R"; else echo "::warning::tidak ada commit '$pat' di riwayat ref ini"; fi
+          done
+          echo "== 2) Driver menandai tipe/edge sepolicy ke SUSFS (anti DirtySepolicy)? =="
+          grep -rnE 'susfs_add_sus_type|susfs_add_sus_avd_allowed_by_type' $D 2>/dev/null | head -8
+          grep -rqE 'susfs_add_sus_type' $D 2>/dev/null && S_TYPE=1 || S_TYPE=0
+          [ "$S_TYPE" = 1 ] || echo "::warning::driver tidak memanggil susfs_add_sus_type: tipe ksu/ksu_file bisa terbaca VALID oleh detektor DirtySepolicy"
+          echo "== 3) Jalur selinux_hide BakaSU yang BENAR-BENAR dipakai =="
+          grep -q 'ksu_selinux_hide_running' security/selinux/hooks.c 2>/dev/null && ANCHOR=1 || ANCHOR=0
+          OWN_IMPL=0
+          for f in $(find KernelSU/kernel/feature -path '*selinux_hide*' -name '*.c' 2>/dev/null); do
+            grep -qE '^\s*(static\s+)?(int|ssize_t)\s+my_write_context' "$f" && { OWN_IMPL=1; echo "OK      implementasi sendiri my_write_context di $f"; }
+          done
+          echo "== Ringkasan: anchor_susfs_di_kernel=${ANCHOR} bakasu_pakai_implementasi_sendiri=${OWN_IMPL} driver_tandai_tipe=${S_TYPE} =="
+          if [ "$ANCHOR" = 0 ] && [ "$OWN_IMPL" = 1 ]; then
+            echo "::notice::Kernel tanpa anchor susfs -> BakaSU pakai implementasi context/access/setprocattr MILIK SENDIRI (tidak bergantung ke patch SUSFS Jack). Penyamaran node selinuxfs berjalan selama 'Hide SELinux modifications' AKTIF di manager."
+          elif [ "$ANCHOR" = 0 ] && [ "$OWN_IMPL" = 0 ]; then
+            echo "::warning::Kernel tanpa anchor susfs TAPI implementasi sendiri tidak ditemukan (struktur berbeda dari dugaan). Build yang lolos tanpa error link berarti simbolnya tetap ada di tempat lain; kirim isi folder feature/selinux_hide untuk dicek ulang."
+          else
+            echo "::notice::Kernel tree ini punya anchor susfs: BakaSU mendelegasikan context/access/setprocattr ke fungsi SUSFS kernel-side. Pastikan build ini tidak gagal link."
+          fi
+          exit 0
+
+      - name: Integrasikan fgetpriority (aerath-stuff, built-in)
+        if: ${{ env.FGP_ENABLE == 'true' }}
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          rm -rf /tmp/fgp
+          git clone -q "$FGP_REPO" /tmp/fgp
+          if [ -n "$FGP_REF" ]; then
+            git -C /tmp/fgp checkout -q "$FGP_REF" \
+              || { echo "::error::fgetpriority_ref '${FGP_REF}' tidak ditemukan di ${FGP_REPO}"; exit 1; }
+          fi
+          FGP_COMMIT="$(git -C /tmp/fgp rev-parse HEAD)"
+          echo "FGP_COMMIT=${FGP_COMMIT}" >> "$GITHUB_ENV"
+          git -C /tmp/fgp log -1 --format='fgetpriority: %h %s'
+          for f in main.c routine.h routine_kp.c routine_raw.c arch.h kernel.h arm64_branch_insn.h Makefile Kconfig; do
+            test -f "/tmp/fgp/kernel/$f" || { echo "::error::kernel/$f tidak ada di fgetpriority (struktur repo berubah)"; exit 1; }
+          done
+          rm -rf drivers/fgetpriority; mkdir -p drivers/fgetpriority
+          cp -a /tmp/fgp/kernel/. drivers/fgetpriority/
+          rm -f drivers/fgetpriority/Makefile.ddk drivers/fgetpriority/build_ddk.sh
+          # Built-in saja: ubah tristate/default m menjadi bool/default y
+          sed -i -E 's/^([[:space:]]*)tristate "uid filter"/\1bool "uid filter (getpriority hiding)"/; s/^([[:space:]]*)default m$/\1default y/' drivers/fgetpriority/Kconfig
+          grep -q 'bool "uid filter' drivers/fgetpriority/Kconfig || { echo "::error::Kconfig fgetpriority gagal diubah ke bool"; cat drivers/fgetpriority/Kconfig; exit 1; }
+          python3 - <<'PY'
+          p = 'drivers/Kconfig'
+          s = open(p, encoding='utf-8').read()
+          line = 'source "drivers/fgetpriority/Kconfig"'
+          if line not in s:
+              i = s.rfind('\nendmenu')
+              assert i >= 0, 'endmenu tidak ada di drivers/Kconfig'
+              s = s[:i] + '\n' + line + s[i:]
+              open(p, 'w', encoding='utf-8').write(s)
+          PY
+          grep -q 'fgetpriority/' drivers/Makefile \
+            || printf '\nobj-$(CONFIG_FGETPRIORITY) += fgetpriority/\n' >> drivers/Makefile
+          grep -q 'drivers/fgetpriority/Kconfig' drivers/Kconfig
+          grep -q 'fgetpriority/' drivers/Makefile
+          # Hook dipasang di tempat find_user() dipanggil sys_getpriority/setpriority/ioprio_*; fungsi harus tetap terpisah (LTO bisa meng-inline-nya).
+          if grep -qE '^struct user_struct \*find_user\(kuid_t uid\)' kernel/user.c; then
+            sed -i -E 's/^struct user_struct \*find_user\(kuid_t uid\)/noinline struct user_struct *find_user(kuid_t uid)/' kernel/user.c
+            echo "::notice::find_user() ditandai noinline (kernel/user.c)"
+          else
+            grep -n 'find_user' kernel/user.c | head
+            echo "::warning::deklarasi find_user() tidak sesuai dugaan; noinline tidak ditambahkan"
+          fi
+          echo "::notice::fgetpriority ${FGP_COMMIT:0:8} terintegrasi (built-in)"
+
+      - name: Sediakan kallsyms_on_each_symbol() (kernel/kallsyms.c, kernel 4.19)
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          # (Dari build whyred) Link error: "undefined symbol: kallsyms_on_each_symbol" (referenced by vmlinux.o:(try_kallsyms_on_each_symbol)).
+          # kernel/kallsyms.o ikut dikompilasi, jadi fungsi ini tidak aktif di tree ini (tidak ada, atau dibungkus #if yang tidak terpenuhi).
+          # Skrip memeriksa guard preprosesor di sekitar definisi; bila perlu, menambah definisi sendiri HANYA pada kondisi
+          # ketika definisi asli tidak aktif (jadi tidak pernah dobel). Hanya simbol inti kernel (sama dengan versi mainline tanpa modul).
+          python3 - <<'PY'
+          import re, sys
+          p = 'kernel/kallsyms.c'
+          s = open(p, encoding='utf-8').read()
+          for need in ('kallsyms_expand_symbol', 'kallsyms_sym_address', 'kallsyms_num_syms'):
+              if need not in s:
+                  sys.exit("::error::%s tidak ada di kernel/kallsyms.c, struktur berubah; kirim isi file ini" % need)
+          if 'KSU_COMPAT_KALLSYMS_ON_EACH_SYMBOL' in s:
+              print('sudah ditambahkan sebelumnya'); sys.exit(0)
+
+          # Hitung guard preprosesor aktif di titik definisi (kalau ada).
+          m = re.search(r'^(?:int|long)\s+kallsyms_on_each_symbol\s*\(', s, re.M)
+          guards = []
+          if m:
+              stack = []
+              for line in s[:m.start()].split('\n'):
+                  t = line.strip()
+                  if not t.startswith('#'): continue
+                  d = re.sub(r'^#\s*', '', t)
+                  if d.startswith('ifdef'):    stack.append('defined(%s)' % d.split()[1])
+                  elif d.startswith('ifndef'): stack.append('!defined(%s)' % d.split()[1])
+                  elif re.match(r'if\b', d):   stack.append('(%s)' % re.sub(r'/\*.*?\*/|//.*$', '', d[2:]).strip())
+                  elif d.startswith('elif') or d.startswith('else'):
+                      if stack: stack[-1] = '!(%s)' % stack[-1] if d.startswith('else') else '0'
+                  elif d.startswith('endif'):
+                      if stack: stack.pop()
+              guards = stack
+              print('Definisi asli ada di baris', s[:m.start()].count('\n') + 1, '| guard:', guards or '(tanpa guard)')
+              if not guards:
+                  # definisi asli aktif tanpa guard: tree sudah punya fungsinya, tidak ada yang perlu ditambahkan
+                  print('kallsyms_on_each_symbol() sudah terdefinisi tanpa guard di tree ini; tidak ada yang ditambahkan')
+                  sys.exit(0)
+          else:
+              print('Definisi asli tidak ada di kernel/kallsyms.c')
+
+          cond = ('#if !(%s)\n' % ' && '.join(guards)) if guards else ''
+          end  = '#endif /* guard asli */\n' if guards else ''
+          body = '''
+          /* KSU_COMPAT_KALLSYMS_ON_EACH_SYMBOL: backport untuk kernel 4.19 (dipakai driver KernelSU). Hanya simbol inti kernel. */
+          %sint kallsyms_on_each_symbol(int (*fn)(void *, const char *, struct module *, unsigned long), void *data)
+          {
+          \tchar namebuf[KSYM_NAME_LEN];
+          \tunsigned long i;
+          \tunsigned int off;
+          \tint ret;
+
+          \tfor (i = 0, off = 0; i < kallsyms_num_syms; i++) {
+          \t\toff = kallsyms_expand_symbol(off, namebuf, ARRAY_SIZE(namebuf));
+          \t\tret = fn(data, namebuf, NULL, kallsyms_sym_address(i));
+          \t\tif (ret != 0)
+          \t\t\treturn ret;
+          \t}
+          \treturn 0;
+          }
+          %s''' % (cond, end)
+          import textwrap
+          body = textwrap.dedent(body.replace('\n          ', '\n'))
+          open(p, 'w', encoding='utf-8').write(s.rstrip('\n') + '\n' + body)
+          print('kallsyms_on_each_symbol() ditambahkan di akhir', p)
+          PY
+          tail -30 kernel/kallsyms.c
+          grep -n 'kallsyms_on_each_symbol' include/linux/kallsyms.h || echo "(tidak dideklarasikan di kallsyms.h; driver mendeklarasikan sendiri)"
+
+      - name: Izinkan KALLSYMS_ALL tanpa DEBUG_KERNEL (init/Kconfig)
+        # BakaSU (hook "SUSFS Inline Hook") selalu menyalakan KALLSYMS_ALL (lihat step Build kernel), jadi step ini
+        # selalu dijalankan, bukan hanya untuk fgetpriority/mode syscall_table seperti build xxKSU.
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          # Kconfig 4.19: KALLSYMS_ALL "depends on DEBUG_KERNEL && KALLSYMS". Mengaktifkan DEBUG_KERNEL mengubah
+          # banyak kode driver (qcacld-3.0: "incomplete type 'struct stack_trace'"), jadi cukup lepas dependensinya.
+          # Efeknya hanya memasukkan simbol data (sys_call_table) ke kallsyms, dibutuhkan hook syscall_table dan fgetpriority.
+          python3 - <<'PY'
+          import re, sys
+          p = 'init/Kconfig'
+          s = open(p, encoding='utf-8').read()
+          m = re.search(r'(config KALLSYMS_ALL\n(?:[^\n]*\n)*?\s*depends on )DEBUG_KERNEL && KALLSYMS', s)
+          if not m:
+              i = s.find('config KALLSYMS_ALL')
+              print(s[i:i+400] if i >= 0 else 'config KALLSYMS_ALL tidak ada')
+              sys.exit('::error::blok KALLSYMS_ALL di init/Kconfig tidak sesuai dugaan')
+          s = s[:m.start()] + m.group(1) + 'KALLSYMS' + s[m.end():]
+          open(p, 'w', encoding='utf-8').write(s)
+          print('init/Kconfig: KALLSYMS_ALL tidak lagi butuh DEBUG_KERNEL')
+          PY
+          grep -n -A6 'config KALLSYMS_ALL' init/Kconfig
+
+      - name: Setup NoMount (v2.3.1)
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          # Script setup diambil dari tag yang sama dengan versi yang dipasang.
+          curl -fLSs --retry 3 -o /tmp/nomount-setup.sh \
+            "https://raw.githubusercontent.com/maxsteeel/nomount/${NOMOUNT_VERSION}/kernel/setup.sh" \
+            || { echo "::error::Gagal mengunduh kernel/setup.sh NoMount ${NOMOUNT_VERSION} (HTTP 404 = tag/path tidak ada)"; exit 1; }
+          sh /tmp/nomount-setup.sh "${NOMOUNT_VERSION}"
+
+          echo "== NoMount yang terpasang =="
+          git -C NoMount describe --tags --always
+
+          test -L fs/nomount
+          test -f fs/nomount/nomount.c
+          grep -q 'fs/nomount/Kconfig' fs/Kconfig
+          grep -q 'CONFIG_NOMOUNT' fs/Makefile
+
+      - name: Audit SELinux (enforcing bersih) & jejak sepolicy KernelSU
+        if: env.SELINUX_HARDEN == 'true'
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          echo "== Pola 'paksa permissive' di security/selinux (hanya informasi) =="
+          HACKS="$(git grep -nE 'selinux_enforcing[[:space:]]*=[[:space:]]*0[[:space:]]*;|selinux_state\.enforcing[[:space:]]*=[[:space:]]*0[[:space:]]*;|SECURITY_SELINUX_PERMISSIVE|selinux_permissive' -- security/selinux include/linux/selinux.h init 2>/dev/null || true)"
+          if [ -n "$HACKS" ]; then
+            echo "$HACKS"
+            echo "::warning::Ada baris yang tampak memaksa SELinux permissive di tree (lihat log). Periksa manual."
+          else
+            echo "(tidak ada)"
+          fi
+
+          echo "== Aturan sepolicy yang disuntikkan driver KernelSU =="
+          RULES="$(grep -rlE 'ksu_permissive|apply_kernelsu_rules' KernelSU --include='*.c' --include='*.h' 2>/dev/null || true)"
+          echo "File: ${RULES:-(tidak ditemukan)}"
+          if [ -n "$RULES" ]; then
+            echo "-- SEBELUM --"
+            grep -nE 'ksu_(permissive|type|typeattribute|attribute|allow|auditallow|dontaudit|transition|type_transition|genfscon|xperm)\b|KERNEL_SU_(DOMAIN|FILE)' $RULES | head -80 || true
+            if [ "$KSU_SEPOLICY_NO_PERMISSIVE" = "true" ]; then
+              perl -pi -e 's/^(\s*)(ksu_permissive\s*\([^;]*KERNEL_SU_DOMAIN[^;]*\)\s*;)/$1\/* enforcing-clean: $2 *\//' $RULES
+              N="$(grep -c 'enforcing-clean:' $RULES | awk -F: '{s+=$NF} END{print s+0}')"
+              echo "-- Pemanggilan ksu_permissive(KERNEL_SU_DOMAIN) yang dinonaktifkan: ${N} --"
+              if [ "$N" -eq 0 ]; then
+                echo "::notice::Tidak ada ksu_permissive(KERNEL_SU_DOMAIN) di driver ini; tidak ada yang diubah."
+              fi
+              grep -n 'ksu_permissive' $RULES | head -20 || true
+            fi
+          fi
+          echo "::notice::Domain/tipe KernelSU (mis. su, ksu_file) adalah bagian bawaan root; kernel tidak bisa menghilangkannya."
+
+      - name: Patch dts panel untuk MIUI/HyperOS
+        working-directory: kernel_source
+        run: |
+          # Disalin dari bagian "Building for MIUI" di build.sh tree ini.
+          D=arch/arm64/boot/dts/vendor/qcom
+          # u <pola> <file...>: hapus komentar "//" di depan pola (aktifkan kembali baris)
+          u() { p="$1"; shift; for f in "$@"; do sed -i "s|//${p}|${p}|g" "$D/$f"; done; }
+
+          # Dimensi panel
+          sed -i 's/<154>/<1537>/g' $D/dsi-panel-j1s* $D/dsi-panel-j2*
+          sed -i 's/<155>/<1544>/g' $D/dsi-panel-j3s-37-02-0a-dsc-video.dtsi
+          sed -i 's/<155>/<1545>/g' $D/dsi-panel-j11-38-08-0a-fhd-cmd.dtsi
+          sed -i 's/<155>/<1546>/g' $D/dsi-panel-k11a-38-08-0a-dsc-cmd.dtsi $D/dsi-panel-l11r-38-08-0a-dsc-cmd.dtsi
+          sed -i 's/<70>/<695>/g' $D/dsi-panel-j11-38-08-0a-fhd-cmd.dtsi $D/dsi-panel-j3s-37-02-0a-dsc-video.dtsi \
+                                  $D/dsi-panel-k11a-38-08-0a-dsc-cmd.dtsi $D/dsi-panel-l11r-38-08-0a-dsc-cmd.dtsi
+          sed -i 's/<71>/<710>/g' $D/dsi-panel-j1s* $D/dsi-panel-j2*
+
+          # Smart FPS dan qsync
+          sed -i 's|// mi,mdss-dsi-pan-enable-smart-fps|mi,mdss-dsi-pan-enable-smart-fps|g' $D/dsi-panel*
+          sed -i 's|// mi,mdss-dsi-smart-fps-max_framerate|mi,mdss-dsi-smart-fps-max_framerate|g' $D/dsi-panel*
+          sed -i 's|// qcom,mdss-dsi-pan-enable-smart-fps|qcom,mdss-dsi-pan-enable-smart-fps|g' $D/dsi-panel*
+          sed -i 's|qcom,mdss-dsi-qsync-min-refresh-rate|//qcom,mdss-dsi-qsync-min-refresh-rate|g' $D/dsi-panel*
+
+          # Refresh rate yang didukung MIUI
+          sed -i 's/120 90 60/120 90 60 50 30/g' $D/dsi-panel-g7a-36-02-0c-dsc-video.dtsi \
+                 $D/dsi-panel-g7a-37-02-0a-dsc-video.dtsi $D/dsi-panel-g7a-37-02-0b-dsc-video.dtsi
+          sed -i 's/144 120 90 60/144 120 90 60 50 48 30/g' $D/dsi-panel-j3s-37-02-0a-dsc-video.dtsi
+
+          # Kontrol brightness dari dtsi
+          u '39 00 00 00 00 00 03 51 03 FF' dsi-panel-j9-38-0a-0a-fhd-video.dtsi
+          u '39 00 00 00 00 00 03 51 0D FF' dsi-panel-j2-p2-1-38-0c-0a-dsc-cmd.dtsi
+          u '39 00 00 00 00 00 05 51 0F 8F 00 00' dsi-panel-j1s-42-02-0a-dsc-cmd.dtsi \
+            dsi-panel-j1s-42-02-0a-mp-dsc-cmd.dtsi dsi-panel-j2-mp-42-02-0b-dsc-cmd.dtsi \
+            dsi-panel-j2-p2-1-42-02-0b-dsc-cmd.dtsi dsi-panel-j2s-mp-42-02-0a-dsc-cmd.dtsi
+          u '39 01 00 00 00 00 03 51 00 00' dsi-panel-j2-38-0c-0a-dsc-cmd.dtsi
+          u '39 01 00 00 00 00 03 51 03 FF' dsi-panel-j11-38-08-0a-fhd-cmd.dtsi dsi-panel-j9-38-0a-0a-fhd-video.dtsi
+          u '39 01 00 00 00 00 03 51 07 FF' dsi-panel-j1u-42-02-0b-dsc-cmd.dtsi \
+            dsi-panel-j2-42-02-0b-dsc-cmd.dtsi dsi-panel-j2-p1-42-02-0b-dsc-cmd.dtsi
+          u '39 01 00 00 00 00 03 51 0F FF' dsi-panel-j1u-42-02-0b-dsc-cmd.dtsi \
+            dsi-panel-j2-42-02-0b-dsc-cmd.dtsi dsi-panel-j2-p1-42-02-0b-dsc-cmd.dtsi
+          u '39 01 00 00 00 00 05 51 07 FF 00 00' dsi-panel-j1s-42-02-0a-dsc-cmd.dtsi \
+            dsi-panel-j1s-42-02-0a-mp-dsc-cmd.dtsi dsi-panel-j2-mp-42-02-0b-dsc-cmd.dtsi \
+            dsi-panel-j2-p2-1-42-02-0b-dsc-cmd.dtsi dsi-panel-j2s-mp-42-02-0a-dsc-cmd.dtsi
+          u '39 01 00 00 01 00 03 51 03 FF' dsi-panel-j11-38-08-0a-fhd-cmd.dtsi
+          u '39 01 00 00 11 00 03 51 03 FF' dsi-panel-j2-p2-1-38-0c-0a-dsc-cmd.dtsi
+
+          git status --short arch/arm64/boot/dts | head -20
+
+      - name: Perbaiki techpack audio saat DEBUG_FS aktif
+        if: env.DEBUG_FS_ON == 'true'
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          # Tree ini dibangun dengan DEBUG_FS mati (resep build.sh). Dengan CONFIG_DEBUG_FS=y, wcd-mbhc-v2.c memakai
+          # DEBUGFS_DIR_NAME dan DEBUGFS_HEADSET_STATUS_FILE_NAME yang tidak terdefinisi (error di build sebelumnya).
+          # Nama itu hanya label entri debugfs, jadi aman diberi nilai cadangan (#ifndef: tidak menimpa definisi yang sudah ada).
+          F=techpack/audio/asoc/codecs/wcd-mbhc-v2.c
+          test -f "$F" || { echo "::warning::$F tidak ada, dilewati"; exit 0; }
+          echo "== Definisi makro di techpack/audio (diagnosis) =="
+          grep -rn 'DEBUGFS_DIR_NAME\|DEBUGFS_HEADSET_STATUS_FILE_NAME' techpack/audio | head -10 || true
+          python3 - "$F" <<'PYF'
+          import re, sys
+          path = sys.argv[1]
+          s = open(path, encoding='utf-8', errors='surrogateescape').read()
+          if 'MBHC_DEBUGFS_FALLBACK' in s:
+              print("sudah diperbaiki:", path); sys.exit(0)
+          incs = list(re.finditer(r'^#include[^\n]*\n', s, flags=re.M))
+          if not incs:
+              raise SystemExit("::error::tidak ada #include di " + path)
+          pos = incs[-1].end()
+          blk = ('\n/* MBHC_DEBUGFS_FALLBACK: nilai cadangan saat CONFIG_DEBUG_FS=y */\n'
+                 '#ifndef DEBUGFS_DIR_NAME\n#define DEBUGFS_DIR_NAME "wcd_mbhc"\n#endif\n'
+                 '#ifndef DEBUGFS_HEADSET_STATUS_FILE_NAME\n#define DEBUGFS_HEADSET_STATUS_FILE_NAME "headset_status"\n#endif\n')
+          open(path, 'w', encoding='utf-8', errors='surrogateescape').write(s[:pos] + blk + s[pos:])
+          print("diperbaiki:", path)
+          PYF
+          grep -n 'MBHC_DEBUGFS_FALLBACK' "$F"
+
+      - name: Build kernel (MIUI/HyperOS)
+        working-directory: kernel_source
+        run: |
+          set -o pipefail
+
+          MAKE_ARGS="ARCH=arm64 SUBARCH=arm64 O=out CC=clang \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu- ${KSU_MAKE_OVERRIDE:-}"
+
+          clang --version | head -1
+          make $MAKE_ARGS ${DEVICE}_defconfig 2>&1 | tee ../build.log
+
+          # --- Opsi MIUI (sama dengan build.sh tree ini) ---
+          scripts/config --file out/.config \
+            --set-str STATIC_USERMODEHELPER_PATH /system/bin/micd \
+            -e PERF_CRITICAL_RT_TASK -e SF_BINDER -e OVERLAY_FS -d DEBUG_FS \
+            -e MIGT -e MIGT_ENERGY_MODEL -e MIHW -e PACKAGE_RUNTIME_INFO \
+            -e BINDER_OPT -e KPERFEVENTS -e MILLET -e PERF_HUMANTASK \
+            -d LTO_CLANG -d LOCALVERSION_AUTO -e XIAOMI_MIUI -d MI_MEMORY_SYSFS \
+            -e TASK_DELAY_ACCT -e MIUI_ZRAM_MEMORY_TRACKING \
+            -d CONFIG_MODULE_SIG_SHA512 -d CONFIG_MODULE_SIG_HASH \
+            -e MI_FRAGMENTION -e PERF_HELPER -e BOOTUP_RECLAIM -e MI_RECLAIM -e RTMM
+
+          # --- Nama versi kernel ---
+          scripts/config --file out/.config --set-str LOCALVERSION "${KERNEL_LOCALVERSION}"
+
+          # --- Governor CPU default saat boot = schedutil (lihat catatan di env CPU_GOV_DEFAULT_SCHEDUTIL) ---
+          # "choice" di Kconfig: semua opsi CPU_FREQ_DEFAULT_GOV_* lain harus eksplisit dimatikan juga,
+          # scripts/config tidak tahu ini saling meniadakan.
+          if [ "$CPU_GOV_DEFAULT_SCHEDUTIL" = "true" ]; then
+            scripts/config --file out/.config \
+              -d CPU_FREQ_DEFAULT_GOV_PERFORMANCE -d CPU_FREQ_DEFAULT_GOV_POWERSAVE \
+              -d CPU_FREQ_DEFAULT_GOV_USERSPACE -d CPU_FREQ_DEFAULT_GOV_ONDEMAND \
+              -d CPU_FREQ_DEFAULT_GOV_CONSERVATIVE -e CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
+          fi
+
+          # --- Sama dengan v5, hanya IPC_LOGGING dimatikan + nama versi ---
+          # PSI dan low memory killer TIDAK disentuh (mengikuti defconfig bawaan tree).
+          # Fitur MIUI (MI_RECLAIM/RTMM/BOOTUP_RECLAIM/MILLET) tetap aktif seperti v5.
+          # Hanya IPC_LOGGING (log debug Qualcomm yang memakan RAM) yang dimatikan.
+          # Frekuensi, governor, dan tabel OPP CPU/GPU tidak disentuh sama sekali.
+          # (Opsi yang tidak ada di tree ini otomatis dibuang oleh olddefconfig.)
+          if [ "$IPC_LOGGING_OFF" = "true" ]; then
+            scripts/config --file out/.config -d IPC_LOGGING
+          else
+            scripts/config --file out/.config -e IPC_LOGGING
+          fi
+
+          # --- SELinux enforcing bersih (mengikuti konvensi GKI) ---
+          # Tanpa jalur "SELinux disabled" (selinux=0 / sysfs disable). DEVELOP tetap aktif agar init
+          # Android bisa mengatur mode; mode akhirnya enforcing dari init/policy, bukan dari kernel.
+          if [ "$SELINUX_HARDEN" = "true" ]; then
+            scripts/config --file out/.config \
+              -e SECURITY -e SECURITY_SELINUX -e SECURITY_SELINUX_DEVELOP \
+              -d SECURITY_SELINUX_BOOTPARAM -d SECURITY_SELINUX_DISABLE
+          fi
+
+          # --- Perbaikan jaringan: 5G + WiFi ---
+          if [ "$NET_TUNE" = "true" ]; then
+            # TCP_CONG_BBR berada di dalam menu TCP_CONG_ADVANCED; tanpa itu olddefconfig membuang BBR diam-diam
+            # (itulah sebabnya build sebelumnya tetap memakai cubic). DEFAULT_TCP_CONG / DEFAULT_NET_SCH adalah
+            # nilai turunan dari pilihan DEFAULT_*, jadi yang diset adalah pilihannya, bukan stringnya.
+            # Tree ini tidak punya pilihan default qdisc (DEFAULT_NET_SCH tidak ada), jadi qdisc default tidak bisa diubah lewat config.
+            scripts/config --file out/.config \
+              -e TCP_CONG_ADVANCED -e TCP_CONG_BBR \
+              -d DEFAULT_CUBIC -d DEFAULT_RENO -e DEFAULT_BBR \
+              -e NET_SCH_FQ -e NET_SCH_FQ_CODEL \
+              -d CFG80211_DEFAULT_PS \
+              -e NETFILTER_XT_TARGET_TCPMSS -e NETFILTER_XT_MATCH_OWNER -e NETFILTER_XT_MATCH_QUOTA2
+          fi
+
+          # --- BakaSU + NoMount ---
+          # Hook tree lama sudah dinonaktifkan di step Setup BakaSU (guard CONFIG_KSU dialihkan); hook dipasang driver.
+          ksu_has() { grep -qE "^[[:space:]]*config[[:space:]]+$1([[:space:]]|$)" drivers/kernelsu/Kconfig; }
+          scripts/config --file out/.config -e KSU -e KALLSYMS -e KALLSYMS_ALL -e NOMOUNT -e SECCOMP
+          # Mode hook BakaSU = "SUSFS Inline Hook" (satu pilihan Kconfig 'choice' dengan KSU_MANUAL_HOOK / KSU_TRACEPOINT_HOOK).
+          # KSU_SUSFS dihidupkan di blok SUSFS_OPTS di bawah; hook ksu_handle_* sudah dipasang langkah 'Pasang hook inline SUSFS (Jack)'.
+          scripts/config --file out/.config -d KSU_MANUAL_HOOK -d KSU_TRACEPOINT_HOOK -e KSU_SUSFS
+          echo "Mode hook BakaSU: SUSFS Inline Hook (CONFIG_KSU_SUSFS)"
+          if [ "$KSU_STEALTH" = "true" ]; then
+            if ksu_has KSU_NOPRINTK; then
+              scripts/config --file out/.config -e KSU_NOPRINTK -d KSU_DEBUG
+              echo "::notice::KSU_STEALTH: KSU_NOPRINTK=y"
+            else
+              echo "::notice::BakaSU ${KSU_LABEL} tidak punya opsi KSU_NOPRINTK (sudah dihapus upstream); KSU_STEALTH dilewati"
+            fi
+          fi
+          # fgetpriority built-in (drivers/fgetpriority): butuh sys_call_table/simbol di kallsyms (KALLSYMS_ALL, sudah diaktifkan di atas).
+          if [ "$FGP_ENABLE" = "true" ]; then
+            scripts/config --file out/.config -e FGETPRIORITY
+          fi
+          # DEBUG_FS: opsi MIUI di atas mematikannya; dinyalakan lagi jika input debug_fs=true.
+          if [ "$DEBUG_FS_ON" = "true" ]; then
+            scripts/config --file out/.config -e DEBUG_FS
+            echo "DEBUG_FS dinyalakan (debug_fs=true)"
+          fi
+
+          # --- SUSFS ---
+          SUSFS_OPTS=""
+          if [ "$SUSFS_ENABLE" = "true" ]; then
+            scripts/config --file out/.config \
+              -e KSU_SUSFS -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT \
+              -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+              -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG -e KSU_SUSFS_OPEN_REDIRECT -e KSU_SUSFS_SUS_MAP
+            if [ "$SUSFS_PRIORITY_UID_FILTER" = "true" ]; then
+              scripts/config --file out/.config -e KSU_SUSFS_PRIORITY_UID_FILTER
+            else
+              scripts/config --file out/.config -d KSU_SUSFS_PRIORITY_UID_FILTER
+            fi
+            SUSFS_OPTS="CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MOUNT CONFIG_KSU_SUSFS_SUS_KSTAT CONFIG_KSU_SUSFS_SPOOF_UNAME CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG CONFIG_KSU_SUSFS_OPEN_REDIRECT CONFIG_KSU_SUSFS_SUS_MAP"
+            [ "$SUSFS_PRIORITY_UID_FILTER" = "true" ] && SUSFS_OPTS="$SUSFS_OPTS CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER"
+            [ "$SUSFS_KERNEL_LOG" = "true" ] && SUSFS_OPTS="$SUSFS_OPTS CONFIG_KSU_SUSFS_ENABLE_LOG"
+            # TRY_UMOUNT sisi driver (supercall.c) memanggil susfs_add_try_umount(), yang TIDAK ada di patch
+            # kernel SUSFS v2.3.0 (error: implicit declaration). Umount sudah ditangani KernelSU lewat
+            # feature/kernel_umount.c, jadi opsi ini dimatikan. SUS_MEMFD juga dimatikan (tidak ada di patch ini).
+            scripts/config --file out/.config -d KSU_SUSFS_TRY_UMOUNT -d KSU_SUSFS_SUS_MEMFD
+            if [ "$SUSFS_KERNEL_LOG" = "true" ]; then
+              scripts/config --file out/.config -e KSU_SUSFS_ENABLE_LOG
+            else
+              scripts/config --file out/.config -d KSU_SUSFS_ENABLE_LOG
+            fi
+          fi
+
+          # --- Default MM (swappiness, lru_gen min_ttl, ZRAM lz4) ---
+          # v37: swappiness & min_ttl dibuat lebih moderat (lihat komentar di env MM_TUNE_*) supaya game
+          # tidak memicu reclaim/swap berlebihan saat working-set masih aktif dipakai -> mengurangi microstutter.
+          if [ "$MM_TUNE" = "true" ]; then
+            if grep -qE '^int vm_swappiness = [0-9]+;' mm/vmscan.c; then
+              sed -i -E "s/^int vm_swappiness = [0-9]+;/int vm_swappiness = ${MM_TUNE_SWAPPINESS};/" mm/vmscan.c
+              echo "OK      vm_swappiness default = ${MM_TUNE_SWAPPINESS}"
+            else
+              echo "::warning::pola 'int vm_swappiness = N;' tidak ditemukan di mm/vmscan.c, swappiness tidak diubah"
+            fi
+            if grep -qE 'lru_gen_min_ttl' mm/vmscan.c; then
+              sed -i -E "s/^(static unsigned long|static u64|unsigned long|u64)[[:space:]]+lru_gen_min_ttl[[:space:]]*(__read_mostly)?[[:space:]]*=[[:space:]]*[^;]+;/\1 lru_gen_min_ttl = ${MM_TUNE_LRU_GEN_MIN_TTL_MS};/" mm/vmscan.c
+              grep -n 'lru_gen_min_ttl' mm/vmscan.c | head -5 || true
+            else
+              echo "::notice::Tree ini tidak punya MGLRU (lru_gen_min_ttl tidak ada), bagian min_ttl dilewati"
+            fi
+          fi
+
+          make $MAKE_ARGS olddefconfig 2>&1 | tee -a ../build.log
+
+          # --- Pastikan simbol hook terpilih benar-benar aktif. Jika tidak, tampilkan Kconfig-nya + sisa konfigurasi KSU,
+          #     lalu coba penuhi "depends on" simbol itu secara otomatis (positif -> -e, negasi -> -d) dan olddefconfig ulang.
+          HOOK_SYM="$KSU_HOOK_SYM"
+          if [ -n "$HOOK_SYM" ] && ! grep -q "^CONFIG_${HOOK_SYM}=y" out/.config; then
+            echo "::warning::CONFIG_${HOOK_SYM} tidak aktif setelah olddefconfig; diagnosis + coba penuhi dependensinya"
+            echo "== KSU/KPROBES/KALLSYMS di defconfig tree =="
+            grep -nE 'KSU|KPROBES|KALLSYMS' "arch/arm64/configs/${DEVICE}_defconfig" || echo "(tidak ada)"
+            echo "== KSU/KPROBES/KALLSYMS di out/.config (SESUDAH olddefconfig) =="
+            grep -E '^(# )?CONFIG_(KSU|KPROBES|KALLSYMS|MODULES|HAVE_KPROBES)[A-Z0-9_]*[= ]' out/.config || true
+            python3 - "$HOOK_SYM" <<'PYDEP' > /tmp/ksu-dep-opts.txt
+          import re, sys
+          sym = sys.argv[1]
+          err = lambda *a: print(*a, file=sys.stderr)
+          lines = open('drivers/kernelsu/Kconfig', encoding='utf-8').read().split('\n')
+          idx = next((i for i, l in enumerate(lines) if re.match(r'^config\s+' + sym + r'\s*$', l)), None)
+          if idx is None:
+              err('simbol', sym, 'tidak ada di drivers/kernelsu/Kconfig'); sys.exit(0)
+          hdr = re.compile(r'^(config|menuconfig|choice|endchoice|menu|endmenu|if|endif|comment|source)\b')
+          c0 = None
+          for i in range(idx, -1, -1):
+              if lines[i].startswith('endchoice'): break
+              if lines[i].startswith('choice'): c0 = i; break
+          err('== Kconfig: blok', 'choice' if c0 is not None else 'config', 'yang memuat', sym, '==')
+          if c0 is not None:
+              c1 = next((i for i in range(idx, len(lines)) if lines[i].startswith('endchoice')), len(lines) - 1)
+              err('\n'.join(lines[c0:c1 + 1]))
+          else:
+              e = next((i for i in range(idx + 1, len(lines)) if hdr.match(lines[i])), len(lines))
+              err('\n'.join(lines[idx:e]))
+          # kumpulkan "depends on" milik simbol (dan header choice, jika ada)
+          deps = []
+          e = next((i for i in range(idx + 1, len(lines)) if hdr.match(lines[i])), len(lines))
+          scopes = [lines[idx + 1:e]]
+          if c0 is not None:
+              f = next((i for i in range(c0 + 1, len(lines)) if lines[i].startswith('config')), len(lines))
+              scopes.append(lines[c0 + 1:f])
+          for sc in scopes:
+              for l in sc:
+                  m = re.match(r'^\s*depends on\s+(.*)$', l)
+                  if m: deps.append(re.sub(r'\s+if\s+.*$', '', m.group(1)).strip())
+          opts = []
+          for ex in deps:
+              if '||' in ex or re.search(r'[=<>]', ex):
+                  err('dependensi tidak bisa diselesaikan otomatis:', ex); continue
+              for tok in ex.split('&&'):
+                  tok = tok.strip().strip('()').strip()
+                  neg = tok.startswith('!')
+                  name = tok.lstrip('!').strip().strip('()')
+                  if re.fullmatch(r'[A-Z0-9_]+', name) and name not in ('y', 'm', 'n', sym):
+                      opts += ['-d' if neg else '-e', name]
+          err('dependensi terdeteksi:', deps, '->', ' '.join(opts) or '(tidak ada)')
+          print(' '.join(opts))
+          PYDEP
+            DEP_OPTS="$(cat /tmp/ksu-dep-opts.txt)"
+            echo "== Opsi dependensi yang diterapkan: ${DEP_OPTS:-(tidak ada)} =="
+            if [ -n "$DEP_OPTS" ]; then
+              scripts/config --file out/.config $DEP_OPTS -e "$HOOK_SYM"
+              make $MAKE_ARGS olddefconfig 2>&1 | tee -a ../build.log
+            fi
+            if ! grep -q "^CONFIG_${HOOK_SYM}=y" out/.config; then
+              echo "== KSU di out/.config setelah percobaan ulang =="
+              grep -E '^(# )?CONFIG_(KSU|KPROBES|KALLSYMS|MODULES)[A-Z0-9_]*[= ]' out/.config || true
+              echo "::error::CONFIG_${HOOK_SYM} tetap tidak aktif. Kirim log ini (blok Kconfig + daftar KSU di atas) untuk diagnosis."
+              exit 1
+            fi
+            echo "OK      CONFIG_${HOOK_SYM}=y (setelah memenuhi dependensi)"
+          fi
+
+          # --- Tahap prepare (bounds.c, asm-offsets, vdso, dll) sekali saja, sebelum build penuh ---
+          # Jika error muncul di sini, penyebabnya toolchain/tree.
+          if ! make $MAKE_ARGS prepare > ../prepare.log 2>&1; then
+            echo "== prepare gagal; 60 baris terakhir prepare.log =="
+            tail -n 60 ../prepare.log
+            echo "::error::Tahap prepare gagal ; lihat prepare.log"
+            cat ../prepare.log >> ../build.log
+            exit 1
+          fi
+          echo "OK      make prepare"
+
+          # Kode versi driver yang benar-benar dipakai compiler diverifikasi setelah build selesai
+          # (step "Verifikasi versi driver = versi manager (BakaSU)", dari berkas .cmd kbuild).
+
+          # Pastikan opsi benar-benar aktif (Kconfig membuang opsi yang tidak dikenal)
+          MISSING=0
+          FGP_OPT=""; [ "$FGP_ENABLE" = "true" ] && FGP_OPT="CONFIG_FGETPRIORITY"
+          for opt in CONFIG_KSU CONFIG_NOMOUNT CONFIG_KALLSYMS CONFIG_SECCOMP CONFIG_SECURITY_SELINUX CONFIG_XIAOMI_MIUI ${FGP_OPT} ${SUSFS_OPTS}; do
+            if grep -q "^${opt}=y" out/.config; then
+              echo "OK      ${opt}=y"
+            else
+              echo "MISSING ${opt}  (tidak aktif di out/.config)"
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            echo "== Diagnosis: KSU/NOMOUNT di out/.config =="
+            grep -E '^(# )?CONFIG_(KSU|NOMOUNT|OVERLAY_FS|KPROBES|MODULES)[A-Z0-9_]*[= ]' out/.config || true
+            echo "== Kconfig KSU =="
+            sed -n '1,60p' drivers/kernelsu/Kconfig || true
+            echo "::error::Ada opsi kernel yang tidak aktif, lihat daftar MISSING di atas. Jika CONFIG_KSU hilang: periksa Kconfig BakaSU di log (drivers/kernelsu harus terpasang dan terdaftar di drivers/Kconfig)."
+            exit 1
+          fi
+          # Pastikan opsi hook KernelSU sesuai mode yang dipilih (keduanya saling meniadakan)
+          if [ "$DEBUG_FS_ON" = "true" ]; then
+            grep -q '^CONFIG_DEBUG_FS=y' out/.config \
+              && echo "OK      CONFIG_DEBUG_FS=y" \
+              || { echo "::error::debug_fs=true tetapi CONFIG_DEBUG_FS tidak aktif di out/.config"; exit 1; }
+          fi
+          WANT="CONFIG_${KSU_HOOK_SYM}"
+          if ! grep -q "^${WANT}=y" out/.config; then
+            echo "== KSU/KALLSYMS di out/.config =="; grep -E '^(# )?CONFIG_(KSU|KALLSYMS|KALLSYMS_ALL|MODULES|KPROBES)[A-Z0-9_]*[= ]' out/.config || true
+            echo "::error::${WANT} tidak aktif di out/.config (cek dependensi KSU/KALLSYMS/ARM64 di Kconfig BakaSU)"
+            exit 1
+          fi
+          if ! grep -q '^CONFIG_KALLSYMS_ALL=y' out/.config; then
+            echo "::error::CONFIG_KALLSYMS_ALL tidak aktif (dibutuhkan hook SUSFS Inline + fgetpriority)"; exit 1
+          fi
+          if [ "$SUSFS_ENABLE" = "true" ]; then
+            if ! grep -q '^CONFIG_KSU_SUSFS=y' out/.config; then
+              echo "::error::CONFIG_KSU_SUSFS tidak aktif di out/.config (Kconfig sisi KernelSU tidak mengenalnya atau dependensi KSU tidak terpenuhi)"
+              exit 1
+            fi
+            echo "== Opsi SUSFS di out/.config =="
+            grep -E '^CONFIG_KSU_SUSFS' out/.config || true
+            SUSFS_SUB="$(grep -cE '^CONFIG_KSU_SUSFS_[A-Z_]+=y' out/.config || true)"
+            echo "Sub-opsi SUSFS aktif: ${SUSFS_SUB} (10 = SUS_PATH, SUS_MOUNT, SUS_KSTAT, SPOOF_UNAME, ENABLE_LOG, HIDE_KSU_SUSFS_SYMBOLS, SPOOF_CMDLINE_OR_BOOTCONFIG, OPEN_REDIRECT, SUS_MAP, PRIORITY_UID_FILTER)"
+            if [ "$SUSFS_PRIORITY_UID_FILTER" = "true" ] && [ "$SUSFS_KERNEL_LOG" = "true" ] && [ "${SUSFS_SUB:-0}" -ne 10 ]; then
+              echo "::warning::Sub-opsi SUSFS aktif ${SUSFS_SUB}, diharapkan 10 (opsi bawaan lain seperti TRY_UMOUNT/SUS_MEMFD sengaja dimatikan)"
+            fi
+          fi
+          grep -E '^CONFIG_(KSU|KPROBES|KALLSYMS|SECCOMP)' out/.config || true
+          if [ "$FGP_ENABLE" = "true" ]; then
+            grep -q "^CONFIG_KALLSYMS_ALL=y" out/.config || { echo "::error::CONFIG_KALLSYMS_ALL tidak aktif (dibutuhkan fgetpriority)"; exit 1; }
+          fi
+          if [ "$CPU_GOV_DEFAULT_SCHEDUTIL" = "true" ]; then
+            grep -q '^CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y' out/.config \
+              && echo "OK      CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y" \
+              || echo "::warning::CPU_GOV_DEFAULT_SCHEDUTIL: schedutil tidak jadi default governor di out/.config"
+          fi
+          echo "== SELinux & block layer di out/.config =="
+          grep -E '^(CONFIG_SECURITY_SELINUX[A-Z_]*=|# CONFIG_SECURITY_SELINUX[A-Z_]* is not set|CONFIG_DEFAULT_SECURITY|CONFIG_SCSI_MQ_DEFAULT=|CONFIG_MQ_IOSCHED_[A-Z_]*=|CONFIG_IOSCHED_[A-Z_]*=|CONFIG_DEFAULT_IOSCHED=|CONFIG_BLK_DEV_ZONED=)' out/.config || true
+          if [ "$SELINUX_HARDEN" = "true" ]; then
+            for opt in CONFIG_SECURITY_SELINUX CONFIG_SECURITY_SELINUX_DEVELOP; do
+              grep -q "^${opt}=y" out/.config || { echo "::error::${opt} tidak aktif"; exit 1; }
+            done
+            for opt in CONFIG_SECURITY_SELINUX_DISABLE CONFIG_SECURITY_SELINUX_BOOTPARAM; do
+              if grep -q "^${opt}=y" out/.config; then
+                echo "::error::${opt} masih aktif (harus mati agar SELinux tidak bisa dimatikan)"; exit 1
+              fi
+            done
+          fi
+          echo "== Opsi jaringan/WiFi (untuk dibandingkan dengan build lain) =="
+          grep -E '^CONFIG_(CFG80211|MAC80211|CNSS2|CNSS_QCA6390|QCA_CLD_WLAN|IPV6|NETFILTER_XT_TARGET_TCPMSS|NETFILTER_XT_MATCH_(OWNER|QUOTA2|BPF)|CGROUP_BPF|BPF_SYSCALL|INET_UDP_DIAG|TCP_CONG_[A-Z]+|DEFAULT_TCP_CONG|IPC_LOGGING|DEBUG_FS|MILLET|TCP_CONG_ADVANCED|CFG80211_DEFAULT_PS|ZRAM_DEF_COMP_[A-Z0-9]+|NET_SCH_FQ|DEFAULT_NET_SCH|DEFAULT_BBR|IPA3|RMNET|MHI_BUS|PCI_MSM)[A-Z0-9_]*[= ]' out/.config || true
+          if [ "$NET_TUNE" = "true" ]; then
+            for opt in CONFIG_TCP_CONG_BBR CONFIG_DEFAULT_BBR; do
+              grep -q "^${opt}=y" out/.config && echo "OK      ${opt}=y" \
+                || echo "::warning::NET_TUNE: ${opt} tidak aktif di out/.config (cek dependensi di net/ipv4/Kconfig / net/sched/Kconfig)"
+            done
+            grep -E '^CONFIG_DEFAULT_(TCP_CONG|NET_SCH)=' out/.config || true
+          fi
+          echo "== Status opsi memori/PSI & versi (hanya informasi, tidak diubah) =="
+          grep -E '^(CONFIG_LOCALVERSION=|CONFIG_PSI=|CONFIG_PSI_DEFAULT_DISABLED=|CONFIG_ANDROID_LOW_MEMORY_KILLER=|CONFIG_MILLET=|CONFIG_MI_RECLAIM=|CONFIG_RTMM=|CONFIG_BOOTUP_RECLAIM=)' out/.config || true
+          for opt in MI_RECLAIM RTMM BOOTUP_RECLAIM MILLET; do
+            grep -q "^CONFIG_${opt}=y" out/.config && echo "OK      CONFIG_${opt}=y" || echo "::warning::CONFIG_${opt} tidak aktif"
+          done
+          for opt in IPC_LOGGING; do
+            grep -q "^CONFIG_${opt}=y" out/.config && echo "MASIH AKTIF: CONFIG_${opt} (ditarik dependensi lain)" || echo "mati: CONFIG_${opt}"
+          done
+          # Hanya informasi (nama simbol display berbeda antar tree, jadi tidak dijadikan syarat)
+          echo "== Opsi display di out/.config =="
+          grep -E '^CONFIG_(DRM|MSM_SDE|MSM_DSI|DRM_MSM|FB_MSM|MSM_)[A-Z0-9_]*=' out/.config | head -40 || true
+
+          make $MAKE_ARGS -j"$(nproc)" 2>&1 | tee -a ../build.log
+          echo "== Info KernelSU di build ini =="
+          grep -E '^-- (KernelSU|KSU|BakaSU|SUSFS)' ../build.log | sort -u || true
+          echo "== Driver BakaSU / SUSFS ikut ter-link? =="
+          grep -cE ' [a-zA-Z] (ksu_|susfs_)' out/System.map || true
+          grep -E ' [a-zA-Z] (kernelsu_init|susfs_init)$' out/System.map || true
+
+          test -f out/arch/arm64/boot/Image
+          echo "Generating dtb..."
+          find out/arch/arm64/boot/dts -name '*.dtb' -exec cat {} + > out/arch/arm64/boot/dtb
+          ls -la out/arch/arm64/boot/Image out/arch/arm64/boot/dtb
+          strings out/arch/arm64/boot/Image | grep -m1 'Linux version' || true
+          REL="$(cat out/include/config/kernel.release)"
+          echo "kernel.release = $REL"
+          if [ "$REL" != "4.19.${KERNEL_SUBLEVEL}${KERNEL_LOCALVERSION}" ]; then
+            echo "::warning::Nama versi tidak sesuai target (4.19.${KERNEL_SUBLEVEL}${KERNEL_LOCALVERSION}), hasil: $REL"
+          fi
+
+      - name: Diagnosis BakaSU (informasi, tidak menggagalkan build)
+        working-directory: kernel_source
+        run: |
+          set +e
+          echo "== Driver BakaSU ikut ter-link? (jumlah simbol ksu_ di System.map) =="
+          grep -cE ' [a-zA-Z] ksu_' out/System.map
+          grep -E ' [a-zA-Z] (kernelsu_init|ksu_handle_[a-z_]+)$' out/System.map | head -12
+          echo "== Config terkait =="
+          grep -E '^(# )?CONFIG_(KSU|KALLSYMS|KALLSYMS_ALL|SECCOMP|SECURITY_SELINUX|FGETPRIORITY)[A-Z_]*[= ]' out/.config
+          echo "== SUSFS / fgetpriority ikut ter-link? =="
+          echo "simbol susfs_: $(grep -cE ' [a-zA-Z] susfs_' out/System.map)"
+          grep -E 'susfs_init|gphook_find_user|fgetpriority_init' out/System.map | head -6
+          echo "== Waktu build kernel (cocokkan dengan uname -v di HP untuk memastikan zip yang benar ter-flash) =="
+          strings out/arch/arm64/boot/Image* 2>/dev/null | grep -m1 'Linux version'
+
+      - name: Verifikasi versi driver = versi manager (BakaSU), tanpa dirty
+        working-directory: kernel_source
+        run: |
+          set +e
+          BAD=0
+          echo "== 1) Angka: -DKSU_VERSION yang benar-benar dipakai compiler (dari berkas .cmd kbuild) =="
+          GOT="$(grep -rhoE 'DKSU_VERSION=[0-9]+' out/drivers/kernelsu 2>/dev/null | sort -u)"
+          echo "${GOT:-(tidak ditemukan)}"
+          if [ -z "$GOT" ]; then
+            echo "::error::-DKSU_VERSION tidak ditemukan di out/drivers/kernelsu; versi driver tidak bisa dipastikan = ${KSU_MGR_CODE}"; BAD=1
+          elif [ "$GOT" = "DKSU_VERSION=${KSU_MGR_CODE}" ]; then
+            echo "OK      angka versi driver ${KSU_MGR_CODE} = versionCode manager"
+          else
+            echo "::error::Angka versi driver ($(echo $GOT | tr '\n' ' ')) BEDA dari manager ${KSU_MGR_CODE}"; BAD=1
+          fi
+          echo "== 2) Nama: 'BakaSU version name' dari build (harus = ${KSU_LABEL}, hash upstream) =="
+          NAME="$(grep -h 'BakaSU version name:' ../build.log 2>/dev/null | sed 's/.*version name: *//' | sort -u)"
+          echo "${NAME:-(tidak ditemukan)}"
+          if [ -z "$NAME" ]; then
+            echo "::warning::nama versi tidak tercetak di build.log; tidak bisa diverifikasi"
+          elif [ "$NAME" = "$KSU_LABEL" ]; then
+            echo "OK      nama versi driver = ${KSU_LABEL}"
+          else
+            echo "::error::Nama versi driver '${NAME}' BEDA dari ${KSU_LABEL} (hash bukan commit upstream / ada commit lokal)"; BAD=1
+          fi
+          echo "== 3) Repo KernelSU/ harus commit upstream dan tidak dirty =="
+          echo "HEAD   : $(git -C KernelSU rev-parse --short=8 HEAD) (upstream ${KSU_COMMIT:0:8})"
+          [ "$(git -C KernelSU rev-parse HEAD)" = "$KSU_COMMIT" ] || { echo "::error::HEAD KernelSU/ berubah dari commit upstream"; BAD=1; }
+          DT="$(git -C KernelSU status --porcelain --untracked-files=no)"
+          if [ -n "$DT" ]; then echo "$DT"; echo "::error::KernelSU/ dirty setelah build"; BAD=1; else echo "OK      KernelSU/ bersih (tidak -dirty)"; fi
+          [ "$BAD" = 0 ] || exit 1
+          echo "::notice::Driver BakaSU ${KSU_LABEL}, versi ${KSU_MGR_CODE} = manager, tidak dirty"
+
+      - name: Ringkasan error (jika gagal)
+        if: failure()
+        run: |
+          test -f build.log || exit 0
+          echo "== 40 error pertama =="
+          grep -n -E 'error:|undefined symbol|\*\*\* ' build.log | head -40 || true
+          if grep -q -E "undefined (symbol|reference).*ksu_" build.log; then
+            echo "::error::Ada simbol ksu_* yang dipanggil kode tree tetapi tidak disediakan driver fork ini (hook sumber bawaan tree belum sepenuhnya dinonaktifkan)."
+          fi
+          if grep -q "cannot be used against symbol '__crc_" build.log; then
+            echo "::error::Simbol EXPORT gagal diberi versi oleh genksyms (cari 'version generation failed')."
+          fi
+          if grep -q -E "error:.*ksu|undefined (symbol|reference).*KSU" build.log; then
+            echo "::error::Ada error terkait KSU: periksa daftar sisa baris ksu_ di file tree pada step Setup KernelSU (guard hook lama harus sudah dialihkan)."
+          fi
+          grep -n "version generation failed" build.log | head -10 || true
+
+      - name: Package AnyKernel3
+        run: |
+          set -eo pipefail
+          # Fork AnyKernel3 milik tree ini (branch kona) membaca kernels/Image dan kernels/dtb.
+          # Zip tidak menyertakan dtbo.img; partisi dtbo stock tidak diganti.
+          git clone --depth=1 -b kona --single-branch https://github.com/liyafe1997/AnyKernel3 anykernel
+          rm -rf anykernel/kernels
+          mkdir -p anykernel/kernels
+          cp kernel_source/out/arch/arm64/boot/Image anykernel/kernels/
+          cp kernel_source/out/arch/arm64/boot/dtb anykernel/kernels/
+          cd anykernel
+          zip -r9 ../VORQEN-POCO-F4-munch-HyperOS-${TOOLCHAIN}.zip ./* -x .git .gitignore out/ ./*.zip
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: VORQEN-POCO-F4-munch-HyperOS-${{ matrix.toolchain }}
+          path: VORQEN-POCO-F4-munch-HyperOS-${{ matrix.toolchain }}.zip
+          if-no-files-found: error
+
+      - name: Publish ke GitHub Release (unduh langsung, tanpa zip ganda)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="munch-hyperos-${TOOLCHAIN}-${{ github.run_number }}"
+          if [ "$TOOLCHAIN" = "zyc" ]; then TC_DESC="ZyCromerZ Clang 16.0.6 (${ZYC_TAG}); varian uji, kalau video/kamera crash pakai varian proton"; else TC_DESC="proton-clang 20210522"; fi
+          ASSETS=(VORQEN-POCO-F4-munch-HyperOS-${TOOLCHAIN}.zip)
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --prerelease \
+            --title "VORQEN POCO F4 munch HyperOS kernel (${TOOLCHAIN}) #${{ github.run_number }}" \
+            --notes "Kernel 4.19.352-vorqen (label kosmetik, source asli 4.19.325, varian MIUI/HyperOS) + BakaSU ${KSU_LABEL} @ ${KSU_COMMIT:0:8} (kode versi ${KSU_MGR_CODE:-bawaan}; hook SUSFS Inline Hook; SUSFS: ${SUSFS_ENABLE}; DEBUG_FS: ${DEBUG_FS_ON}; fgetpriority built-in: ${FGP_ENABLE} ${FGP_COMMIT:0:8}; SELinux: ${KSU_SEL_NOTE:-tanpa fix}) + NoMount ${NOMOUNT_VERSION} built-in. Manager: APK BakaSU v4.2.0-rc3 (versionCode ${KSU_MGR_CODE}) dari https://github.com/Baka-SU/BakaSU/releases ; pasang juga metamodule NoMount ${NOMOUNT_VERSION}. Toolchain: ${TC_DESC}. SELinux: tanpa jalur disabled, enforcing ditentukan init. Belum diuji di semua build HyperOS: backup boot stock sebelum flash."
+          echo "Release: https://github.com/${{ github.repository }}/releases/tag/$TAG"
+
+      - name: Upload build log (jika gagal)
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-log-${{ matrix.toolchain }}
+          path: |
+            build.log
+            prepare.log
+            kernel_source/out/.config
+            kernel_source/KernelSU/kernel/Kconfig
+            kernel_source/KernelSU/kernel/Kbuild
+            kernel_source/KernelSU/kernel/Makefile
+          include-hidden-files: true
+          if-no-files-found: ignore
